@@ -2,11 +2,24 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
+pub struct OpenSession {
+    pub id: i64,
+    pub game_key: String,
+    pub game_name: String,
+    pub started_at: String,
+    pub seconds: i64,
+    pub exe_path: Option<String>,
+    pub refract_id: Option<String>,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct GameRule {
     pub id: i64,
     pub folder: String,
     pub game_name: String,
     pub refract_id: Option<String>,
+    pub exe_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +106,9 @@ impl Storage {
         if !cols.iter().any(|c| c == "refract_id") {
             conn.execute("ALTER TABLE sessions ADD COLUMN refract_id TEXT", [])?;
         }
+        if !cols.iter().any(|c| c == "is_paused") {
+            conn.execute("ALTER TABLE sessions ADD COLUMN is_paused INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         let rule_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(game_rules)")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -133,28 +149,37 @@ impl Storage {
     pub fn close_session(&self, session_id: i64, seconds: i64, ended_at: &str) -> anyhow::Result<()> {
         let minutes = seconds / 60;
         self.conn.execute(
-            "UPDATE sessions SET seconds = ?1, minutes = ?2, ended_at = ?3, is_open = 0 WHERE id = ?4",
+            "UPDATE sessions SET seconds = ?1, minutes = ?2, ended_at = ?3, is_open = 0, is_paused = 0 WHERE id = ?4",
             params![seconds, minutes, ended_at, session_id],
         )?;
         Ok(())
     }
 
-    pub fn open_session(&self) -> anyhow::Result<Option<(i64, String, String, String, i64, Option<String>, Option<String>)>> {
+    pub fn set_session_paused(&self, session_id: i64, paused: bool) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET is_paused = ?1 WHERE id = ?2",
+            params![if paused { 1 } else { 0 }, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn open_session(&self) -> anyhow::Result<Option<OpenSession>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, discord_game_id, game_name, started_at, seconds, exe_path, refract_id
+            "SELECT id, discord_game_id, game_name, started_at, seconds, exe_path, refract_id, is_paused
              FROM sessions WHERE is_open = 1 ORDER BY id DESC LIMIT 1",
         )?;
         let res = stmt
             .query_row([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
+                Ok(OpenSession {
+                    id: r.get(0)?,
+                    game_key: r.get(1)?,
+                    game_name: r.get(2)?,
+                    started_at: r.get(3)?,
+                    seconds: r.get(4)?,
+                    exe_path: r.get(5)?,
+                    refract_id: r.get(6)?,
+                    paused: r.get::<_, i64>(7)? != 0,
+                })
             })
             .optional()?;
         Ok(res)
@@ -274,6 +299,9 @@ impl Storage {
                 if existing.refract_id.is_none() {
                     existing.refract_id = r.refract_id.clone();
                 }
+                if existing.exe_path.is_none() {
+                    existing.exe_path = r.exe_path.clone();
+                }
                 existing.folder = Some(r.folder.clone());
             } else {
                 summaries.push(GameSummary {
@@ -283,7 +311,7 @@ impl Storage {
                     last_played_at: String::new(),
                     session_count: 0,
                     refract_id: r.refract_id,
-                    exe_path: None,
+                    exe_path: r.exe_path,
                     folder: Some(r.folder),
                 });
             }
@@ -317,23 +345,30 @@ impl Storage {
     pub fn list_rules(&self) -> anyhow::Result<Vec<GameRule>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, folder, game_name, refract_id FROM game_rules ORDER BY game_name")?;
+            .prepare("SELECT id, folder, game_name, refract_id, exe_path FROM game_rules ORDER BY game_name")?;
         let rows = stmt.query_map([], |r| {
             Ok(GameRule {
                 id: r.get(0)?,
                 folder: r.get(1)?,
                 game_name: r.get(2)?,
                 refract_id: r.get(3)?,
+                exe_path: r.get(4)?,
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
-    pub fn add_rule(&self, folder: &str, game_name: &str, refract_id: Option<&str>) -> anyhow::Result<()> {
+    pub fn add_rule(
+        &self,
+        folder: &str,
+        game_name: &str,
+        refract_id: Option<&str>,
+        exe_path: Option<&str>,
+    ) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO game_rules (folder, game_name, refract_id) VALUES (?1,?2,?3)
-             ON CONFLICT(folder) DO UPDATE SET game_name=?2, refract_id=?3",
-            params![folder, game_name, refract_id],
+            "INSERT INTO game_rules (folder, game_name, refract_id, exe_path) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(folder) DO UPDATE SET game_name=?2, refract_id=?3, exe_path=COALESCE(?4, exe_path)",
+            params![folder, game_name, refract_id, exe_path],
         )?;
         Ok(())
     }

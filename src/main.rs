@@ -7,14 +7,14 @@ mod sync;
 mod text_input;
 
 use crate::auth::{
-    AuthStore, DevicePoll, DeviceStart, OAuthTokens, RefractAuth, device_poll, device_start,
-    pkce_login_blocking, redirect_uri,
+    AuthExpiredError, AuthStore, DevicePoll, DeviceStart, OAuthTokens, RefractAuth, device_poll,
+    device_start, pkce_login_blocking, redirect_uri,
 };
 use crate::config::Config;
 use crate::discord_cache::{DiscordCache, DiscordGame, MatchVia, ProcessMatch, fetch_games};
-use crate::storage::{GameRule, GameSummary, PendingSync, SessionLog, Storage};
+use crate::storage::{GameRule, GameSummary, SessionLog, Storage};
 use crate::sync::refract::{LibraryGame, RefractTarget};
-use crate::sync::{GameContext, LibraryLookup, SyncTarget, TargetGameId};
+use crate::sync::{GameContext, LibraryLookup, SyncTarget};
 use crate::text_input::TextInput;
 use gpui::*;
 use std::path::PathBuf;
@@ -23,6 +23,58 @@ use std::time::{Duration, Instant};
 use sysinfo::System;
 
 const LOGO_BYTES: &[u8] = include_bytes!("../assets/gintoki_logo.png");
+
+/// Palette: obsidian-slate neutral surfaces paired with silver-ice blue
+/// echoing the Gintoki mark, with restrained semantic status tones.
+mod theme {
+    pub const BG_BASE: u32 = 0x0e1116;
+    pub const BG_SURFACE: u32 = 0x141820;
+    pub const BG_RAISED: u32 = 0x1b202a;
+    pub const BG_HOVER: u32 = 0x222936;
+    pub const BG_SELECTED: u32 = 0x1d2736;
+
+    pub const BORDER_SUBTLE: u32 = 0x232a37;
+    pub const BORDER_STRONG: u32 = 0x333e52;
+
+    pub const TEXT_PRIMARY: u32 = 0xeef2f7;
+    pub const TEXT_SECONDARY: u32 = 0x9aa6b8;
+    pub const TEXT_MUTED: u32 = 0x748196;
+
+    pub const ACCENT: u32 = 0x8cc5f8;
+    pub const ACCENT_HOVER: u32 = 0xb0d8fc;
+    pub const ACCENT_INK: u32 = 0x0a1018;
+    pub const ACCENT_TINT: u32 = 0x18283b;
+
+    pub const LIVE: u32 = 0x4ade80;
+    pub const LIVE_BG: u32 = 0x132b20;
+
+    pub const PAUSED: u32 = 0xf5b74c;
+    pub const PAUSED_BG: u32 = 0x2d2312;
+
+    pub const DANGER: u32 = 0xef6b73;
+    pub const DANGER_BG: u32 = 0x2e171b;
+}
+
+/// Crisp 24x24 Lucide-style monochrome SVG icons rendered via GPUI's `svg().data(...)`.
+mod ui_icons {
+    pub const SETTINGS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>"##;
+    pub const BACK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>"##;
+    pub const PLUS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>"##;
+    pub const CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##;
+    pub const PAUSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000000"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>"##;
+    pub const PLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000000"><path d="M7 4.7a1 1 0 0 1 1.5-.86l11 6.3a1 1 0 0 1 0 1.72l-11 6.3A1 1 0 0 1 7 17.3V4.7z"/></svg>"##;
+    pub const STOP: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000000"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>"##;
+    pub const LIST: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><circle cx="4.5" cy="6" r="1" fill="#000000"/><circle cx="4.5" cy="12" r="1" fill="#000000"/><circle cx="4.5" cy="18" r="1" fill="#000000"/></svg>"##;
+    pub const CHEVRON_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##;
+    pub const CLOCK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>"##;
+    pub const TRASH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>"##;
+    pub const FOLDER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>"##;
+    pub const REFRESH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>"##;
+    pub const DOWNLOAD: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>"##;
+    pub const MINUS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>"##;
+    pub const GAMEPAD: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6" x2="10" y1="12" y2="12"/><line x1="8" x2="8" y1="10" y2="14"/><circle cx="15" cy="13" r=".8" fill="#000000"/><circle cx="17.5" cy="11" r=".8" fill="#000000"/><rect x="2" y="6" width="20" height="12" rx="5"/></svg>"##;
+    pub const SEARCH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>"##;
+}
 
 #[cfg(windows)]
 mod winmenu {
@@ -105,7 +157,7 @@ mod winmenu {
         let hwnd = win32.hwnd.get() as HWND;
         unsafe {
             ensure_settings_item(hwnd);
-            let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as isize);
+            let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as *const () as isize);
             if old != 0 {
                 OLD_PROC.store(old, Ordering::SeqCst);
             }
@@ -126,7 +178,6 @@ struct ActiveGame {
     steam_ids: Vec<String>,
     refract_id: Option<String>,
     exe_path: Option<String>,
-    started_at: String,
     accumulated_secs: u64,
     last_tick: Instant,
     paused: bool,
@@ -142,6 +193,7 @@ impl ActiveGame {
     }
 }
 
+#[derive(Clone)]
 struct MatchInfo {
     id: String,
     name: String,
@@ -190,7 +242,35 @@ struct SyncResult {
     session_id: i64,
     target: String,
     success: bool,
+    auth_expired: bool,
     message: String,
+}
+
+struct TooltipText {
+    text: SharedString,
+}
+
+impl Render for TooltipText {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_STRONG))
+            .text_xs()
+            .text_color(rgb(theme::TEXT_PRIMARY))
+            .child(self.text.clone())
+    }
+}
+
+fn tooltip_view(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| {
+        let t = text.clone();
+        cx.new(move |_| TooltipText { text: t }).into()
+    }
 }
 
 struct AppModel {
@@ -206,6 +286,12 @@ struct AppModel {
 
     view: ViewMode,
     active: Option<ActiveGame>,
+    /// When the user explicitly clicks Stop & Save, suppress auto-restarting
+    /// tracking for that game while its process remains open.
+    suppressed_game_key: Option<String>,
+    suppressed_game_name: Option<String>,
+    last_matched: Option<MatchInfo>,
+
     summaries: Vec<GameSummary>,
     selected_game: Option<GameSummary>,
     selected_logs: Vec<SessionLog>,
@@ -216,7 +302,9 @@ struct AppModel {
     library_games: Vec<LibraryGame>,
     add_status: String,
     export_status: String,
-    status_msg: String,
+    /// Brief user-facing notice shown subtly when an action/sync completes or errors.
+    notice: Option<(String, bool)>,
+    notice_open_settings: bool,
     last_seen: String,
 
     pkce_rx: Option<Receiver<anyhow::Result<OAuthTokens>>>,
@@ -272,6 +360,9 @@ impl AppModel {
             login_status: String::new(),
             view: ViewMode::Home,
             active: None,
+            suppressed_game_key: None,
+            suppressed_game_name: None,
+            last_matched: None,
             summaries: Vec::new(),
             selected_game: None,
             selected_logs: Vec::new(),
@@ -281,7 +372,8 @@ impl AppModel {
             library_games: Vec::new(),
             add_status: String::new(),
             export_status: String::new(),
-            status_msg: "Ready".into(),
+            notice: None,
+            notice_open_settings: false,
             last_seen: String::new(),
             pkce_rx: None,
             device: None,
@@ -299,6 +391,16 @@ impl AppModel {
         model
     }
 
+    fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.notice = Some((msg.into(), is_error));
+        self.notice_open_settings = false;
+    }
+
+    fn set_auth_expired_notice(&mut self, msg: impl Into<String>) {
+        self.notice = Some((msg.into(), true));
+        self.notice_open_settings = true;
+    }
+
     fn reload_rules(&mut self) {
         self.rules = self.storage.list_rules().unwrap_or_default();
     }
@@ -312,28 +414,48 @@ impl AppModel {
                     .storage
                     .sessions_for_game(&updated.key, &updated.name)
                     .unwrap_or_default();
+            } else {
+                self.selected_game = None;
+                self.selected_logs.clear();
             }
         }
     }
 
+    fn select_game_by_key(&mut self, key: &str, toggle: bool) {
+        if toggle && self.selected_game.as_ref().is_some_and(|s| s.key == key) {
+            self.selected_game = None;
+            self.selected_logs.clear();
+            return;
+        }
+        if let Some(g) = self.summaries.iter().find(|s| s.key == key) {
+            self.selected_logs = self
+                .storage
+                .sessions_for_game(&g.key, &g.name)
+                .unwrap_or_default();
+            self.selected_game = Some(g.clone());
+        }
+    }
+
     fn resume_open_session(&mut self) {
-        if let Ok(Some((id, key, name, started_at, secs, exe_path, refract_id))) =
-            self.storage.open_session()
-        {
-            let steam_ids = Vec::new(); // TODO: implement DiscordCache::lookup_steam_ids(&key) if needed
+        if let Ok(Some(open)) = self.storage.open_session() {
+            let name = open.game_name.clone();
+            let paused = open.paused;
             self.active = Some(ActiveGame {
-                session_id: id,
-                game_key: key,
-                name,
-                steam_ids,
-                refract_id,
-                exe_path,
-                started_at,
-                accumulated_secs: secs as u64,
+                session_id: open.id,
+                game_key: open.game_key,
+                name: open.game_name,
+                steam_ids: Vec::new(),
+                refract_id: open.refract_id,
+                exe_path: open.exe_path,
+                accumulated_secs: open.seconds.max(0) as u64,
                 last_tick: Instant::now(),
-                paused: false,
+                paused,
             });
-            self.status_msg = "Resumed active session".into();
+            if paused {
+                self.set_notice(format!("{} is paused", name), false);
+            } else {
+                self.set_notice(format!("Resumed tracking {}", name), false);
+            }
         }
     }
 
@@ -341,7 +463,6 @@ impl AppModel {
         if !self.has_auth {
             return;
         }
-        let cache = &self.cache;
         if let Ok(pending) = self.storage.pending_syncs(&|_key| Vec::new()) {
             for p in pending {
                 if !p.synced_targets.split(',').any(|t| t == "refract") {
@@ -410,7 +531,7 @@ impl AppModel {
                 ),
             })),
             ProcessMatch::SkippedNoPath => {
-                Some(Err(format!("{} → skipped (path unavailable)", name)))
+                Some(Err(format!("{} -> skipped (path unavailable)", name)))
             }
             ProcessMatch::None => None,
         }
@@ -439,6 +560,27 @@ impl AppModel {
         }
     }
 
+    fn stop_active_and_suppress(&mut self) {
+        if let Some(act) = self.active.as_ref() {
+            let key = act.game_key.clone();
+            let name = act.name.clone();
+            self.finalize_active(true);
+            self.suppressed_game_key = Some(key);
+            self.suppressed_game_name = Some(name.clone());
+            self.set_notice(format!("Stopped tracking {} and saved session", name), false);
+        }
+    }
+
+    fn resume_suppressed(&mut self) {
+        if let Some(info) = self.last_matched.clone() {
+            self.suppressed_game_key = None;
+            self.suppressed_game_name = None;
+            let name = info.name.clone();
+            self.start_active(info);
+            self.set_notice(format!("Tracking {}", name), false);
+        }
+    }
+
     fn start_active(&mut self, info: MatchInfo) {
         let now_str = chrono::Utc::now().to_rfc3339();
         if let Ok(session_id) = self.storage.insert_open_session(
@@ -455,7 +597,6 @@ impl AppModel {
                 steam_ids: info.steam_ids,
                 refract_id: info.refract_id,
                 exe_path: info.exe_path,
-                started_at: now_str,
                 accumulated_secs: 0,
                 last_tick: Instant::now(),
                 paused: false,
@@ -469,7 +610,9 @@ impl AppModel {
             if act.paused {
                 act.paused = false;
                 act.last_tick = Instant::now();
-                self.status_msg = format!("Resumed tracking {}", act.name);
+                let _ = self.storage.set_session_paused(act.session_id, false);
+                let name = act.name.clone();
+                self.set_notice(format!("Resumed tracking {}", name), false);
             } else {
                 act.accumulated_secs += act.last_tick.elapsed().as_secs();
                 act.paused = true;
@@ -479,19 +622,13 @@ impl AppModel {
                     act.accumulated_secs as i64,
                     &now_str,
                 );
-                if act.accumulated_secs >= 60 && self.has_auth {
-                    let _ = self.sync_tx.send(SyncRequest {
-                        session_id: act.session_id,
-                        game_key: act.game_key.clone(),
-                        game_name: act.name.clone(),
-                        minutes: (act.accumulated_secs / 60) as u32,
-                        refract_id: act.refract_id.clone(),
-                        steam_ids: act.steam_ids.clone(),
-                    });
-                }
-                self.status_msg = format!("Paused tracking {}", act.name);
-                self.reload_summaries();
+                let _ = self.storage.set_session_paused(act.session_id, true);
+                let name = act.name.clone();
+                // Do not sync mid-session on pause; Refract adds `req.minutes` onto total playtime,
+                // so partial syncs would double-count when the session later resumes and closes.
+                self.set_notice(format!("Paused tracking {}", name), false);
             }
+            self.reload_summaries();
         }
     }
 
@@ -580,6 +717,7 @@ struct GintokiView {
     key_input: Entity<TextInput>,
     client_input: Entity<TextInput>,
     port_input: Entity<TextInput>,
+    add_search_input: Entity<TextInput>,
 }
 
 impl GintokiView {
@@ -590,18 +728,21 @@ impl GintokiView {
         };
         let key_input = cx.new(|cx| TextInput::new("rfk_... personal API key", true, cx));
         let client_input = cx
-            .new(|cx| TextInput::new_with_value("Refract OAuth client id", false, &client_id, cx));
+            .new(|cx| TextInput::new_with_value("OAuth client ID", false, &client_id, cx));
         let port_input =
-            cx.new(|cx| TextInput::new_with_value("Loopback port", false, &port.to_string(), cx));
+            cx.new(|cx| TextInput::new_with_value("49180", false, &port.to_string(), cx));
+        let add_search_input = cx.new(|cx| TextInput::new("Search your Refract library…", false, cx));
         cx.observe(&key_input, |_, _, cx| cx.notify()).detach();
         cx.observe(&client_input, |_, _, cx| cx.notify()).detach();
         cx.observe(&port_input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&add_search_input, |_, _, cx| cx.notify()).detach();
         Self {
             model,
             menu_installed: false,
             key_input,
             client_input,
             port_input,
+            add_search_input,
         }
     }
 }
@@ -620,7 +761,9 @@ fn format_duration(secs: u64) -> String {
 }
 
 fn format_minutes(mins: i64) -> String {
-    if mins >= 60 {
+    if mins <= 0 {
+        "0m".to_string()
+    } else if mins >= 60 {
         let h = mins / 60;
         let m = mins % 60;
         if m > 0 {
@@ -636,11 +779,53 @@ fn format_minutes(mins: i64) -> String {
 fn format_datetime(iso: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
         dt.with_timezone(&chrono::Local)
-            .format("%b %d, %Y  %H:%M")
+            .format("%b %d, %Y  ·  %H:%M")
             .to_string()
     } else {
         iso.to_string()
     }
+}
+
+fn format_time_range(started_at: &str, ended_at: &str, is_open: bool) -> String {
+    let start = chrono::DateTime::parse_from_rfc3339(started_at)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string());
+    let end = chrono::DateTime::parse_from_rfc3339(ended_at)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string());
+    match (start, end, is_open) {
+        (Some(s), _, true) => format!("Started {} · ongoing", s),
+        (Some(s), Some(e), false) if s != e => format!("{} – {}", s, e),
+        (Some(s), _, false) => s,
+        _ => String::new(),
+    }
+}
+
+fn format_relative_date(iso: &str) -> String {
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return iso.to_string();
+    };
+    let local = dt.with_timezone(&chrono::Local);
+    let today = chrono::Local::now().date_naive();
+    let date = local.date_naive();
+    let diff = (today - date).num_days();
+    if diff == 0 {
+        format!("Today, {}", local.format("%H:%M"))
+    } else if diff == 1 {
+        format!("Yesterday, {}", local.format("%H:%M"))
+    } else if diff < 7 {
+        local.format("%a, %H:%M").to_string()
+    } else {
+        local.format("%b %d, %Y").to_string()
+    }
+}
+
+fn svg_icon(data: &'static [u8], size_px: f32, color: u32) -> impl IntoElement {
+    svg()
+        .data(data)
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(rgb(color))
 }
 
 impl Render for GintokiView {
@@ -652,283 +837,172 @@ impl Render for GintokiView {
         }
 
         let view = self.model.read(cx).view;
+        let narrow = window.viewport_size().width < px(680.0);
 
-        // Top bar
-        let top_bar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_4()
-            .py_3()
-            .bg(rgb(0x181825))
-            .border_b_1()
-            .border_color(rgb(0x313244))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        img(PathBuf::from(
-                            crate::config::data_dir().join("gintoki_logo.png"),
-                        ))
-                        .size(px(32.0))
-                        .with_fallback(|| {
-                            div()
-                                .size(px(32.0))
-                                .rounded_md()
-                                .bg(rgb(0x89b4fa))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(rgb(0x11111b))
-                                .text_sm()
-                                .child("G")
-                                .into_any_element()
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xcdd6f4))
-                            .child("Gintoki"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(tab_button(
-                        cx,
-                        self.model.clone(),
-                        "tab-home",
-                        "Home",
-                        view == ViewMode::Home || view == ViewMode::AddGame,
-                        |m| m.view = ViewMode::Home,
-                    ))
-                    .child(tab_button(
-                        cx,
-                        self.model.clone(),
-                        "tab-settings",
-                        "Settings",
-                        view == ViewMode::Settings,
-                        |m| m.view = ViewMode::Settings,
-                    )),
-            );
-
+        let top_bar = self.render_top_bar(view, cx);
         let content = match view {
             ViewMode::Settings => self.render_settings(cx),
             ViewMode::AddGame => self.render_add_game(cx),
-            ViewMode::Home => self.render_home(cx),
+            ViewMode::Home => self.render_home(narrow, cx),
         };
 
-        let mut root = div()
+        div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x1e1e2e))
-            .text_color(rgb(0xcdd6f4))
+            .bg(rgb(theme::BG_BASE))
+            .text_color(rgb(theme::TEXT_PRIMARY))
             .child(top_bar)
-            .child(content);
-
-        // Modal overlay for session logs
-        let selected = self.model.read(cx).selected_game.clone();
-        if let Some(game) = selected {
-            let logs = self.model.read(cx).selected_logs.clone();
-            let total_mins = game.total_minutes;
-            let icon_path = self.model.update(cx, |m, _| {
-                m.icon_for(&game.key, game.exe_path.as_deref(), game.folder.as_deref())
-            });
-            let modal = div()
-                .id("logs-modal")
-                .flex()
-                .flex_col()
-                .w(px(520.0))
-                .max_h(px(440.0))
-                .bg(rgb(0x181825))
-                .border_1()
-                .border_color(rgb(0x45475a))
-                .rounded_xl()
-                .shadow_lg()
-                .p_5()
-                .gap_4()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.model.update(cx, |m, cx| {
-                        m.selected_game = None;
-                        m.selected_logs.clear();
-                        cx.notify();
-                    });
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(game_icon_element(icon_path, &game.name, 40.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .text_lg()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(game.name.clone()),
-                                        )
-                                        .child(div().text_sm().text_color(rgb(0xa6adc8)).child(
-                                            format!(
-                                                "{} total  •  {} sessions",
-                                                format_minutes(total_mins),
-                                                logs.len()
-                                            ),
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("close-modal")
-                                .cursor_pointer()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .hover(|s| s.bg(rgb(0x313244)))
-                                .child("✕")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.model.update(cx, |m, cx| {
-                                        m.selected_game = None;
-                                        m.selected_logs.clear();
-                                        cx.notify();
-                                    });
-                                })),
-                        ),
-                )
-                .child(div().h(px(1.0)).bg(rgb(0x313244)))
-                .child(
-                    div()
-                        .id("logs-scroll")
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .overflow_y_scroll()
-                        .flex_1()
-                        .children({
-                            let mut rows: Vec<AnyElement> = Vec::new();
-                            if logs.is_empty() {
-                                rows.push(
-                                    div()
-                                        .py_4()
-                                        .text_color(rgb(0xa6adc8))
-                                        .text_sm()
-                                        .child("No sessions recorded yet.")
-                                        .into_any_element(),
-                                );
-                            }
-                            for log in &logs {
-                                let duration_str = if log.seconds > 0 {
-                                    format_duration(log.seconds as u64)
-                                } else {
-                                    format_minutes(log.minutes)
-                                };
-                                let sync_badge = if log.is_open {
-                                    "Live".to_string()
-                                } else if log.synced_targets.contains("refract") {
-                                    "Synced to Refract".to_string()
-                                } else if log.minutes >= 1 {
-                                    "Local".to_string()
-                                } else {
-                                    "< 1m".to_string()
-                                };
-                                rows.push(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .p_3()
-                                        .rounded_lg()
-                                        .bg(rgb(0x1e1e2e))
-                                        .border_1()
-                                        .border_color(rgb(0x313244))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .child(format_datetime(&log.started_at)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0xa6adc8))
-                                                        .child(format!(
-                                                            "Duration: {}",
-                                                            duration_str
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .bg(if log.is_open {
-                                                    rgb(0x313244)
-                                                } else if log.synced_targets.contains("refract") {
-                                                    rgb(0x1e3a2f)
-                                                } else {
-                                                    rgb(0x313244)
-                                                })
-                                                .text_color(
-                                                    if log.synced_targets.contains("refract") {
-                                                        rgb(0xa6e3a1)
-                                                    } else {
-                                                        rgb(0xcdd6f4)
-                                                    },
-                                                )
-                                                .child(sync_badge),
-                                        )
-                                        .into_any_element(),
-                                );
-                            }
-                            rows
-                        }),
-                );
-
-            root = root.child(
-                deferred(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba(0x11111b99))
-                        .child(modal),
-                )
-                .priority(10),
-            );
-        }
-
-        root.into_any_element()
+            .child(content)
+            .into_any_element()
     }
 }
 
 impl GintokiView {
-    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (summaries, active_info, status_msg, last_seen) = {
+    fn render_top_bar(&mut self, view: ViewMode, cx: &mut Context<Self>) -> AnyElement {
+        let left = if view == ViewMode::Home {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(30.))
+                        .rounded(px(8.))
+                        .bg(rgb(theme::BG_RAISED))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SUBTLE))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(crate::config::data_dir().join("gintoki_logo.png"))
+                                .size(px(28.))
+                                .with_fallback(|| {
+                                    div()
+                                        .size(px(28.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(rgb(theme::ACCENT))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_sm()
+                                        .child("G")
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child("gintoki"),
+                )
+        } else {
+            let title = if view == ViewMode::Settings {
+                "Settings"
+            } else {
+                "Add game"
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .id("top-back")
+                        .size(px(30.))
+                        .rounded(px(8.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                        .child(svg_icon(ui_icons::BACK, 16.0, theme::TEXT_SECONDARY))
+                        .tooltip(tooltip_view("Back"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.model.update(cx, |m, cx| {
+                                m.view = ViewMode::Home;
+                                cx.notify();
+                            });
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child(title),
+                )
+        };
+
+        let right = if view == ViewMode::Settings {
+            div().into_any_element()
+        } else {
+            div()
+                .id("open-settings")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(rgb(theme::BG_HOVER))
+                        .border_color(rgb(theme::BORDER_STRONG))
+                })
+                .child(svg_icon(ui_icons::SETTINGS, 14.5, theme::TEXT_SECONDARY))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child("Settings"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.model.update(cx, |m, cx| {
+                        m.view = ViewMode::Settings;
+                        cx.notify();
+                    });
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(52.))
+            .flex_shrink_0()
+            .px(px(18.))
+            .bg(rgb(theme::BG_SURFACE))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .child(left)
+            .child(right)
+            .into_any_element()
+    }
+
+    fn render_home(&mut self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (
+            summaries,
+            active_info,
+            selected_game,
+            selected_logs,
+            notice,
+            notice_open_settings,
+            suppressed_name,
+        ) = {
             let m = self.model.read(cx);
             let act = m.active.as_ref().map(|a| {
                 (
+                    a.session_id,
                     a.name.clone(),
                     a.live_secs(),
                     a.paused,
@@ -936,277 +1010,1079 @@ impl GintokiView {
                     a.exe_path.clone(),
                 )
             });
+            let suppressed_running = m
+                .suppressed_game_key
+                .as_ref()
+                .zip(m.last_matched.as_ref())
+                .is_some_and(|(sk, lm)| sk == &lm.id);
             (
                 m.summaries.clone(),
                 act,
-                m.status_msg.clone(),
-                m.last_seen.clone(),
+                m.selected_game.clone(),
+                m.selected_logs.clone(),
+                m.notice.clone(),
+                m.notice_open_settings,
+                if suppressed_running {
+                    m.suppressed_game_name.clone()
+                } else {
+                    None
+                },
             )
         };
 
-        let mut list_rows: Vec<AnyElement> = Vec::new();
-        for game in &summaries {
-            let icon_path = self.model.update(cx, |m, _| {
-                m.icon_for(&game.key, game.exe_path.as_deref(), game.folder.as_deref())
-            });
-            let is_active = active_info.as_ref().is_some_and(|a| a.3 == game.key);
-            let total_str = if is_active {
-                if let Some(ref a) = active_info {
-                    format_duration(a.1)
-                } else {
-                    format_minutes(game.total_minutes)
-                }
-            } else {
-                format_minutes(game.total_minutes)
-            };
-            let last_str = if game.last_played_at.is_empty() {
-                "Added manually".to_string()
-            } else {
-                format!("Last played {}", format_datetime(&game.last_played_at))
-            };
-            let g_key = game.key.clone();
-            let g_name = game.name.clone();
-            list_rows.push(
+        let has_selected = selected_game.is_some();
+        let has_active = active_info.is_some();
+
+        // Build game rows list
+        let list_panel = self.render_game_list(
+            &summaries,
+            active_info.as_ref(),
+            selected_game.as_ref(),
+            has_active,
+            has_selected,
+            cx,
+        );
+
+        // Main pane: full-width list when nothing selected, or inline master-detail split when a game is clicked
+        let main_area: AnyElement = if let Some(sel) = selected_game {
+            let detail_panel = self.render_logs_panel(
+                &sel,
+                &selected_logs,
+                active_info.as_ref(),
+                narrow,
+                cx,
+            );
+            if narrow {
                 div()
-                    .id(SharedString::from(format!("game-row-{}", game.key)))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(if is_active {
-                        rgb(0x2a2b3c)
-                    } else {
-                        rgb(0x181825)
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        rgb(0x89b4fa)
-                    } else {
-                        rgb(0x313244)
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x2a2b3c)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model.update(cx, |m, cx| {
-                            if let Some(g) = m.summaries.iter().find(|s| s.key == g_key) {
-                                m.selected_logs = m
-                                    .storage
-                                    .sessions_for_game(&g.key, &g.name)
-                                    .unwrap_or_default();
-                                m.selected_game = Some(g.clone());
-                                cx.notify();
-                            }
-                        });
-                    }))
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(detail_panel)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(game_icon_element(icon_path, &game.name, 36.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(game.name.clone()),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(rgb(0xa6adc8)).child(last_str),
-                                    ),
-                            ),
+                            .flex_col()
+                            .w(px(330.))
+                            .flex_shrink_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .border_r_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .child(list_panel),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .items_end()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if is_active {
-                                        rgb(0x89b4fa)
-                                    } else {
-                                        rgb(0xcdd6f4)
-                                    })
-                                    .child(total_str),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xa6adc8))
-                                    .child(format!("{} sessions", game.session_count)),
-                            ),
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(detail_panel),
                     )
-                    .into_any_element(),
-            );
-        }
-
-        if list_rows.is_empty() {
-            list_rows.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .py_12()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xa6adc8))
-                            .child("No games tracked yet"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x6c7086))
-                            .child("Start a game or click '+ Add game' below to add one manually."),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        // Bottom bar
-        let bottom_bar = if let Some((name, secs, paused, key, exe_path)) = active_info {
-            let icon_path = self
-                .model
-                .update(cx, |m, _| m.icon_for(&key, exe_path.as_deref(), None));
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px_0()
-                .gap_3()
-                .py_3()
-                .bg(rgb(0x181825))
-                .border_t_1()
-                .border_color(rgb(0x313244))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(game_icon_element(icon_path, &name, 32.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(if paused {
-                                            rgb(0xf9e2af)
-                                        } else {
-                                            rgb(0xa6e3a1)
-                                        })
-                                        .child(if paused {
-                                            format!("Paused  •  {}", format_duration(secs))
-                                        } else {
-                                            format!("Playing  •  {}", format_duration(secs))
-                                        }),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("pause-btn")
-                        .px_4()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(if paused { rgb(0x89b4fa) } else { rgb(0x313244) })
-                        .text_color(if paused { rgb(0x11111b) } else { rgb(0xcdd6f4) })
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_sm()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(if paused { rgb(0xb4befe) } else { rgb(0x45475a) }))
-                        .child(if paused { "▶ Resume" } else { "⏸ Pause" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.model.update(cx, |m, cx| {
-                                m.toggle_pause();
-                                cx.notify();
-                            });
-                        })),
-                )
+                    .into_any_element()
+            }
         } else {
             div()
                 .flex()
+                .flex_col()
+                .flex_1()
+                .overflow_hidden()
+                .child(list_panel)
+                .into_any_element()
+        };
+
+        // Optional subtle inline notice strip (sync result / pause / error)
+        let notice_bar = notice.map(|(msg, is_err)| {
+            div()
+                .flex()
                 .items_center()
-                .justify_center()
-                .px_4()
-                .py_3()
-                .bg(rgb(0x181825))
+                .justify_between()
+                .gap(px(8.))
+                .px(px(18.))
+                .py(px(7.))
+                .flex_shrink_0()
+                .bg(if is_err {
+                    rgb(theme::DANGER_BG)
+                } else {
+                    rgb(theme::BG_RAISED)
+                })
                 .border_t_1()
-                .border_color(rgb(0x313244))
+                .border_color(if is_err {
+                    rgb(0x4c2329)
+                } else {
+                    rgb(theme::BORDER_SUBTLE)
+                })
                 .child(
                     div()
-                        .id("add-game-btn")
+                        .text_xs()
+                        .truncate()
+                        .text_color(if is_err {
+                            rgb(theme::DANGER)
+                        } else {
+                            rgb(theme::TEXT_SECONDARY)
+                        })
+                        .child(msg),
+                )
+                .child(
+                    div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .px_5()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(rgb(0x89b4fa))
-                        .text_color(rgb(0x11111b))
-                        .font_weight(FontWeight::BOLD)
-                        .text_sm()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0xb4befe)))
-                        .child("+ Add game")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.model.update(cx, |m, cx| {
-                                start_add_game_flow(m);
-                                cx.notify();
-                            });
-                        })),
+                        .gap(px(8.))
+                        .flex_shrink_0()
+                        .children(notice_open_settings.then(|| {
+                            div()
+                                .id("notice-open-settings")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_RAISED))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_STRONG))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                .child("Open Settings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| {
+                                        m.notice = None;
+                                        m.notice_open_settings = false;
+                                        m.view = ViewMode::Settings;
+                                        cx.notify();
+                                    });
+                                }))
+                        }))
+                        .child(
+                            div()
+                                .id("dismiss-notice")
+                                .p(px(2.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                .child(svg_icon(ui_icons::CLOSE, 12.0, theme::TEXT_MUTED))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| {
+                                        m.notice = None;
+                                        m.notice_open_settings = false;
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
                 )
-        };
+        });
+
+        let bottom_dock = self.render_bottom_dock(active_info, suppressed_name, cx);
 
         div()
             .flex()
             .flex_col()
             .flex_1()
             .overflow_hidden()
+            .child(main_area)
+            .children(notice_bar)
+            .child(bottom_dock)
+            .into_any_element()
+    }
+
+    fn render_game_list(
+        &mut self,
+        summaries: &[GameSummary],
+        active_info: Option<&(i64, String, u64, bool, String, Option<String>)>,
+        selected_game: Option<&GameSummary>,
+        has_active: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for game in summaries {
+            let icon_path = self.model.update(cx, |m, _| {
+                m.icon_for(&game.key, game.exe_path.as_deref(), game.folder.as_deref())
+            });
+            let active_match = active_info.filter(|a| a.4 == game.key);
+            let is_active = active_match.is_some();
+            let is_paused = active_match.is_some_and(|a| a.3);
+            let is_selected = selected_game.is_some_and(|s| s.key == game.key);
+
+            let total_label = if game.session_count == 0 {
+                "—".to_string()
+            } else {
+                format_minutes(game.total_minutes)
+            };
+            let meta_label = if let Some(a) = active_match {
+                if a.3 {
+                    format!("Paused · {}", format_duration(a.2))
+                } else {
+                    format!("Playing · {}", format_duration(a.2))
+                }
+            } else if game.last_played_at.is_empty() {
+                "Added manually".to_string()
+            } else {
+                format!(
+                    "{} · {} {}",
+                    format_relative_date(&game.last_played_at),
+                    game.session_count,
+                    if game.session_count == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    }
+                )
+            };
+            let g_key = game.key.clone();
+            let icon_size = if compact { 38.0 } else { 42.0 };
+
+            let icon_with_dot = div()
+                .relative()
+                .flex_shrink_0()
+                .child(game_icon_element(icon_path, &game.name, icon_size))
+                .children(is_active.then(|| {
+                    div()
+                        .absolute()
+                        .bottom(px(-2.))
+                        .right(px(-2.))
+                        .size(px(11.))
+                        .rounded(px(6.))
+                        .bg(rgb(if is_selected {
+                            theme::BG_SELECTED
+                        } else {
+                            theme::BG_RAISED
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .rounded(px(4.))
+                                .bg(rgb(if is_paused {
+                                    theme::PAUSED
+                                } else {
+                                    theme::LIVE
+                                })),
+                        )
+                }));
+
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("game-row-{}", game.key)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .bg(rgb(if is_selected {
+                        theme::BG_SELECTED
+                    } else {
+                        theme::BG_SURFACE
+                    }))
+                    .border_1()
+                    .border_color(rgb(if is_selected {
+                        theme::ACCENT
+                    } else if is_active {
+                        if is_paused {
+                            0x4a3b1f
+                        } else {
+                            0x1e4a34
+                        }
+                    } else {
+                        theme::BORDER_SUBTLE
+                    }))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(if is_selected {
+                            theme::BG_SELECTED
+                        } else {
+                            theme::BG_HOVER
+                        }))
+                        .border_color(rgb(if is_selected {
+                            theme::ACCENT
+                        } else {
+                            theme::BORDER_STRONG
+                        }))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model.update(cx, |m, cx| {
+                            m.select_game_by_key(&g_key, true);
+                            cx.notify();
+                        });
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(icon_with_dot)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .truncate()
+                                            .child(game.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(if is_active {
+                                                if is_paused {
+                                                    theme::PAUSED
+                                                } else {
+                                                    theme::LIVE
+                                                }
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            }))
+                                            .truncate()
+                                            .child(meta_label),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if is_selected {
+                                        theme::ACCENT
+                                    } else if game.session_count == 0 {
+                                        theme::TEXT_MUTED
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    }))
+                                    .child(total_label),
+                            )
+                            .child(svg_icon(
+                                ui_icons::CHEVRON_RIGHT,
+                                14.0,
+                                if is_selected {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT_MUTED
+                                },
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .py(px(64.))
+                    .px(px(24.))
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .size(px(48.))
+                            .rounded(px(12.))
+                            .bg(rgb(theme::BG_RAISED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon(ui_icons::GAMEPAD, 22.0, theme::TEXT_MUTED)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child("No games tracked yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("Launch a game to start logging automatically, or add one manually below."),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(18.))
+            .pt(px(14.))
+            .pb(px(8.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child("Games"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded(px(10.))
+                            .bg(rgb(theme::BG_RAISED))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("{}", summaries.len())),
+                    ),
+            )
+            // Keep "+ Add game" reachable even when a game is actively playing
+            .children(has_active.then(|| {
+                div()
+                    .id("header-add-game")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                    .child(svg_icon(ui_icons::PLUS, 13.0, theme::ACCENT))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::ACCENT))
+                            .child("Add game"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model.update(cx, |m, cx| {
+                            start_add_game_flow(m);
+                            cx.notify();
+                        });
+                    }))
+            }));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .overflow_hidden()
+            .child(header)
             .child(
                 div()
                     .id("home-list")
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_4()
+                    .gap(px(6.))
+                    .px(px(16.))
+                    .pb(px(16.))
                     .overflow_y_scroll()
                     .flex_1()
-                    .children(list_rows),
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    fn render_logs_panel(
+        &mut self,
+        game: &GameSummary,
+        logs: &[SessionLog],
+        active_info: Option<&(i64, String, u64, bool, String, Option<String>)>,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let icon_path = self.model.update(cx, |m, _| {
+            m.icon_for(&game.key, game.exe_path.as_deref(), game.folder.as_deref())
+        });
+        let session_word = if logs.len() == 1 {
+            "session"
+        } else {
+            "sessions"
+        };
+
+        let mut log_rows: Vec<AnyElement> = Vec::new();
+        for log in logs {
+            let live_match = active_info.filter(|a| a.0 == log.id);
+            let duration_secs = if let Some(a) = live_match {
+                a.2
+            } else if log.seconds > 0 {
+                log.seconds as u64
+            } else {
+                (log.minutes.max(0) * 60) as u64
+            };
+            let duration_str = format_duration(duration_secs);
+            let range_str = format_time_range(&log.started_at, &log.ended_at, log.is_open);
+
+            let (badge_label, badge_bg, badge_fg) = if let Some(a) = live_match {
+                if a.3 {
+                    ("Paused", theme::PAUSED_BG, theme::PAUSED)
+                } else {
+                    ("Live", theme::LIVE_BG, theme::LIVE)
+                }
+            } else if log.is_open {
+                ("Open", theme::PAUSED_BG, theme::PAUSED)
+            } else if log.synced_targets.split(',').any(|t| t == "refract") {
+                ("Synced", theme::ACCENT_TINT, theme::ACCENT)
+            } else if duration_secs >= 60 {
+                ("Local", theme::BG_RAISED, theme::TEXT_SECONDARY)
+            } else {
+                ("< 1m", theme::BG_RAISED, theme::TEXT_MUTED)
+            };
+
+            log_rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme::BG_RAISED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .truncate()
+                                    .child(format_datetime(&log.started_at)),
+                            )
+                            .children((!range_str.is_empty()).then(|| {
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(range_str)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(duration_str),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(badge_bg))
+                                    .text_color(rgb(badge_fg))
+                                    .child(badge_label),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if log_rows.is_empty() {
+            log_rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .py(px(48.))
+                    .px(px(20.))
+                    .gap(px(10.))
+                    .child(svg_icon(ui_icons::CLOCK, 22.0, theme::TEXT_MUTED))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child("No sessions recorded yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("Launch the game and Gintoki will record sessions here."),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .bg(rgb(theme::BG_SURFACE))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(18.))
+                    .py(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .flex_1()
+                            .overflow_hidden()
+                            .children(narrow.then(|| {
+                                div()
+                                    .id("logs-back-narrow")
+                                    .size(px(28.))
+                                    .rounded(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                    .child(svg_icon(ui_icons::BACK, 15.0, theme::TEXT_SECONDARY))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model.update(cx, |m, cx| {
+                                            m.selected_game = None;
+                                            m.selected_logs.clear();
+                                            cx.notify();
+                                        });
+                                    }))
+                            }))
+                            .child(game_icon_element(icon_path, &game.name, 44.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .truncate()
+                                            .child(game.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .truncate()
+                                            .child(format!(
+                                                "{} total · {} {}",
+                                                format_minutes(game.total_minutes),
+                                                logs.len(),
+                                                session_word
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("close-logs")
+                            .size(px(28.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                            .tooltip(tooltip_view("Close logs"))
+                            .child(svg_icon(ui_icons::CLOSE, 15.0, theme::TEXT_SECONDARY))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.update(cx, |m, cx| {
+                                    m.selected_game = None;
+                                    m.selected_logs.clear();
+                                    cx.notify();
+                                });
+                            })),
+                    ),
             )
             .child(
                 div()
-                    .px_4()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(0x6c7086))
-                    .child(format!("{}  |  {}", status_msg, last_seen)),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(18.))
+                    .pt(px(12.))
+                    .pb(px(6.))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("Sessions · Latest first"),
+                    ),
             )
-            .child(bottom_bar)
+            .child(
+                div()
+                    .id("logs-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(18.))
+                    .pb(px(18.))
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .children(log_rows),
+            )
+            .into_any_element()
+    }
+
+    fn render_bottom_dock(
+        &mut self,
+        active_info: Option<(i64, String, u64, bool, String, Option<String>)>,
+        suppressed_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some((_sid, name, secs, paused, key, exe_path)) = active_info {
+            let icon_path = self
+                .model
+                .update(cx, |m, _| m.icon_for(&key, exe_path.as_deref(), None));
+            let key_for_info = key.clone();
+            let key_for_logs = key.clone();
+
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .h(px(70.))
+                .flex_shrink_0()
+                .px(px(18.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .child(
+                    div()
+                        .id("dock-active-info")
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .flex_1()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .rounded(px(8.))
+                        .py(px(4.))
+                        .px(px(4.))
+                        .hover(|s| s.bg(rgb(theme::BG_RAISED)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model.update(cx, |m, cx| {
+                                m.select_game_by_key(&key_for_info, false);
+                                cx.notify();
+                            });
+                        }))
+                        .child(game_icon_element(icon_path, &name, 42.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .size(px(7.))
+                                                .rounded(px(4.))
+                                                .flex_shrink_0()
+                                                .bg(rgb(if paused {
+                                                    theme::PAUSED
+                                                } else {
+                                                    theme::LIVE
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(if paused {
+                                                    theme::PAUSED
+                                                } else {
+                                                    theme::LIVE
+                                                }))
+                                                .child(if paused { "Paused" } else { "Tracking" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                                .child(format_duration(secs)),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    // 3 clean circular option buttons matching the sketch ("options to pause")
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("pause-btn")
+                                .size(px(36.))
+                                .rounded(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(if paused {
+                                    theme::ACCENT
+                                } else {
+                                    theme::BG_RAISED
+                                }))
+                                .border_1()
+                                .border_color(rgb(if paused {
+                                    theme::ACCENT
+                                } else {
+                                    theme::BORDER_STRONG
+                                }))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(rgb(if paused {
+                                        theme::ACCENT_HOVER
+                                    } else {
+                                        theme::BG_HOVER
+                                    }))
+                                })
+                                .tooltip(tooltip_view(if paused {
+                                    "Resume tracking"
+                                } else {
+                                    "Pause tracking"
+                                }))
+                                .child(svg_icon(
+                                    if paused {
+                                        ui_icons::PLAY
+                                    } else {
+                                        ui_icons::PAUSE
+                                    },
+                                    14.0,
+                                    if paused {
+                                        theme::ACCENT_INK
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    },
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| {
+                                        m.toggle_pause();
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("stop-btn")
+                                .size(px(36.))
+                                .rounded(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(theme::BG_RAISED))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_STRONG))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(rgb(theme::DANGER_BG))
+                                        .border_color(rgb(theme::DANGER))
+                                })
+                                .tooltip(tooltip_view("Stop & save session"))
+                                .child(svg_icon(ui_icons::STOP, 13.0, theme::TEXT_SECONDARY))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| {
+                                        m.stop_active_and_suppress();
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("dock-logs-btn")
+                                .size(px(36.))
+                                .rounded(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(theme::BG_RAISED))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_STRONG))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_HOVER))
+                                        .border_color(rgb(theme::ACCENT))
+                                })
+                                .tooltip(tooltip_view("Show session logs"))
+                                .child(svg_icon(ui_icons::LIST, 15.0, theme::TEXT_SECONDARY))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| {
+                                        m.select_game_by_key(&key_for_logs, true);
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else if let Some(sname) = suppressed_name {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .h(px(64.))
+                .flex_shrink_0()
+                .px(px(18.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .truncate()
+                                .child(format!("Stopped tracking {}", sname)),
+                        )
+                        .child(
+                            div()
+                                .id("resume-suppressed-btn")
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(7.))
+                                .bg(rgb(theme::BG_RAISED))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_STRONG))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                .child("Track again")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| {
+                                        m.resume_suppressed();
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
+                )
+                .child(self.add_game_primary_button(cx))
+                .into_any_element()
+        } else {
+            // Sketch right page: centered "+ Add game" when no game is currently playing
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(64.))
+                .flex_shrink_0()
+                .px(px(18.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .child(self.add_game_primary_button(cx))
+                .into_any_element()
+        }
+    }
+
+    fn add_game_primary_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("add-game-btn")
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .px(px(18.))
+            .py(px(9.))
+            .rounded(px(9.))
+            .bg(rgb(theme::ACCENT))
+            .text_color(rgb(theme::ACCENT_INK))
+            .text_size(px(13.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
+            .child(svg_icon(ui_icons::PLUS, 15.0, theme::ACCENT_INK))
+            .child("Add game")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.model.update(cx, |m, cx| {
+                    start_add_game_flow(m);
+                    cx.notify();
+                });
+            }))
             .into_any_element()
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let (
+            has_auth,
             signed_in,
             login_status,
             loopback_port,
@@ -1216,24 +2092,28 @@ impl GintokiView {
             cache_count,
             last_refresh,
             export_status,
+            last_seen,
             rules,
         ) = {
             let m = self.model.read(cx);
             (
+                m.has_auth,
                 m.signed_in.clone(),
                 m.login_status.clone(),
                 m.loopback_port,
                 m.device
                     .as_ref()
-                    .map(|d| format!("Code: {}  —  {}", d.user_code, d.verification_uri)),
+                    .map(|d| (d.user_code.clone(), d.verification_uri.clone())),
                 m.config.discord_refresh_days,
                 m.config.poll_interval_secs,
                 m.cache.games.len(),
                 m.config
                     .last_discord_refresh
-                    .clone()
+                    .as_deref()
+                    .map(format_relative_date)
                     .unwrap_or_else(|| "never".into()),
                 m.export_status.clone(),
+                m.last_seen.clone(),
                 m.rules.clone(),
             )
         };
@@ -1246,482 +2126,619 @@ impl GintokiView {
             .id("settings-root")
             .flex()
             .flex_col()
-            .gap_4()
-            .p_5()
-            .overflow_y_scroll()
             .flex_1()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Settings"),
-            )
+            .overflow_y_scroll()
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_4()
-                    .rounded_xl()
-                    .bg(rgb(0x181825))
-                    .border_1()
-                    .border_color(rgb(0x313244))
+                    .gap(px(16.))
+                    .max_w(px(720.))
+                    .w_full()
+                    .p(px(22.))
+                    // Refract Account section
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Refract Account"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0xa6adc8))
-                            .child(format!("Status: {}", signed_in)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x6c7086))
-                            .child(format!("OAuth redirect URI to register: {}", redirect)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().w(px(360.0)).child(self.key_input.clone()))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "save-key",
-                                "Save API key",
-                                {
-                                    let key_value = key_value.clone();
-                                    move |m| {
-                                        let k = key_value.trim().to_string();
-                                        if k.is_empty() {
-                                            m.login_status =
-                                                "Enter a personal API key first.".into();
-                                        } else if !k.starts_with("rfk_") {
-                                            m.login_status = "API key must start with rfk_".into();
-                                        } else {
-                                            m.set_auth(Some(k), None);
-                                            m.login_status =
-                                                format!("API key saved. {}", m.signed_in);
-                                        }
-                                    }
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().w(px(220.0)).child(self.client_input.clone()))
-                            .child(div().w(px(90.0)).child(self.port_input.clone()))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "save-oauth",
-                                "Save OAuth settings",
-                                {
-                                    let client_value = client_value.clone();
-                                    let port_value = port_value.clone();
-                                    move |m| {
-                                        let cid = client_value.trim().to_string();
-                                        let port = port_value
-                                            .trim()
-                                            .parse::<u16>()
-                                            .ok()
-                                            .filter(|p| *p >= 1024);
-                                        let Some(port) = port else {
-                                            m.login_status = "Loopback port must be >= 1024".into();
-                                            return;
-                                        };
-                                        let rt = AppModel::rt();
-                                        rt.block_on(async {
-                                            let mut g = m.auth.store.lock().await;
-                                            g.client_id = if cid.is_empty() {
-                                                None
+                        section_card()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .child(section_title("Refract Account"))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .px(px(9.))
+                                            .py(px(3.))
+                                            .rounded(px(10.))
+                                            .bg(rgb(if has_auth {
+                                                theme::LIVE_BG
                                             } else {
-                                                Some(cid.clone())
-                                            };
-                                            g.loopback_port = port;
-                                            g.save().ok();
-                                        });
-                                        m.client_id = cid;
-                                        m.loopback_port = port;
-                                        m.login_status = format!(
-                                            "OAuth settings saved. URI: {}",
-                                            redirect_uri(port)
-                                        );
-                                    }
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "sign-in-pkce",
-                                "Sign in with browser",
-                                {
-                                    let client_value = client_value.clone();
-                                    let port_value = port_value.clone();
-                                    move |m| {
-                                        let cid = client_value.trim().to_string();
-                                        let port = port_value
-                                            .trim()
-                                            .parse::<u16>()
-                                            .ok()
-                                            .filter(|p| *p >= 1024);
-                                        let Some(port) = port else {
-                                            m.login_status =
-                                                "Set a valid loopback port and client id first."
-                                                    .into();
-                                            return;
-                                        };
-                                        if cid.is_empty() {
-                                            m.login_status =
-                                                "Set your Refract OAuth client id first.".into();
-                                            return;
-                                        }
-                                        let rt = AppModel::rt();
-                                        rt.block_on(async {
-                                            let mut g = m.auth.store.lock().await;
-                                            g.client_id = Some(cid.clone());
-                                            g.loopback_port = port;
-                                            g.save().ok();
-                                        });
-                                        m.client_id = cid.clone();
-                                        m.loopback_port = port;
-                                        let (tx, rx) = std::sync::mpsc::channel();
-                                        m.pkce_rx = Some(rx);
-                                        m.login_status = format!(
-                                            "Waiting for approval in browser… Redirect URI: {}",
-                                            redirect_uri(port)
-                                        );
-                                        std::thread::spawn(move || {
-                                            let res = pkce_login_blocking(&cid, port);
-                                            let _ = tx.send(res);
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "sign-in-device",
-                                "Sign in with device code",
-                                {
-                                    let client_value = client_value.clone();
-                                    move |m| {
-                                        let cid = client_value.trim().to_string();
-                                        if cid.is_empty() {
-                                            m.login_status =
-                                                "Set your Refract OAuth client id first.".into();
-                                            return;
-                                        }
-                                        let rt = AppModel::rt();
-                                        rt.block_on(async {
-                                            let mut g = m.auth.store.lock().await;
-                                            g.client_id = Some(cid.clone());
-                                            g.loopback_port = m.loopback_port;
-                                            g.save().ok();
-                                        });
-                                        m.client_id = cid.clone();
-                                        if m.device_rx.is_some() {
-                                            m.login_status =
-                                                "Device sign-in already starting…".into();
-                                            return;
-                                        }
-                                        let (tx, rx) = std::sync::mpsc::channel();
-                                        m.device_rx = Some(rx);
-                                        m.login_status = "Requesting device code…".into();
-                                        std::thread::spawn(move || {
-                                            let rt = tokio::runtime::Runtime::new().unwrap();
-                                            let _ = tx.send(rt.block_on(device_start(&cid)));
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "sign-out",
-                                "Sign out",
-                                |m| {
-                                    m.set_auth(None, None);
-                                    m.device = None;
-                                    m.pkce_rx = None;
-                                    m.login_status = "Signed out.".into();
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0xa6adc8))
-                            .child(login_status),
-                    )
-                    .children(device_info.map(|info| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_sm().child(info))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "cancel-device",
-                                "Cancel",
-                                |m| {
-                                    m.device = None;
-                                    m.login_status = "Device sign-in cancelled.".into();
-                                },
-                            ))
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_4()
-                    .rounded_xl()
-                    .bg(rgb(0x181825))
-                    .border_1()
-                    .border_color(rgb(0x313244))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Tracking & Cache"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
+                                                theme::BG_RAISED
+                                            }))
+                                            .text_color(rgb(if has_auth {
+                                                theme::LIVE
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            }))
+                                            .child(if has_auth { "Connected" } else { "Not signed in" }),
+                                    ),
+                            )
                             .child(
                                 div()
-                                    .text_sm()
-                                    .child(format!("Discord refresh interval: {} days", days)),
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(signed_in),
                             )
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "days-inc",
-                                "+",
-                                |m| {
-                                    m.config.discord_refresh_days =
-                                        m.config.discord_refresh_days.saturating_add(1);
-                                    m.config.save().ok();
-                                },
-                            ))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "days-dec",
-                                "-",
-                                |m| {
-                                    if m.config.discord_refresh_days > 1 {
-                                        m.config.discord_refresh_days -= 1;
-                                        m.config.save().ok();
-                                    }
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .child(format!("Process poll interval: {}s", poll_secs)),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .pt(px(4.))
+                                    .child(field_label("Personal API key"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(div().flex_1().child(self.key_input.clone()))
+                                            .child(action_button(
+                                                cx,
+                                                self.model.clone(),
+                                                "save-key",
+                                                "Save key",
+                                                {
+                                                    let key_value = key_value.clone();
+                                                    move |m| {
+                                                        let k = key_value.trim().to_string();
+                                                        if k.is_empty() {
+                                                            m.login_status =
+                                                                "Enter a personal API key first."
+                                                                    .into();
+                                                        } else if !k.starts_with("rfk_") {
+                                                            m.login_status =
+                                                                "API key must start with rfk_."
+                                                                    .into();
+                                                        } else {
+                                                            m.set_auth(Some(k), None);
+                                                            m.login_status = format!(
+                                                                "API key saved. {}",
+                                                                m.signed_in
+                                                            );
+                                                        }
+                                                    }
+                                                },
+                                            )),
+                                    ),
                             )
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "poll-inc",
-                                "+",
-                                |m| {
-                                    m.config.poll_interval_secs =
-                                        m.config.poll_interval_secs.saturating_add(1);
-                                    m.config.save().ok();
-                                },
-                            ))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "poll-dec",
-                                "-",
-                                |m| {
-                                    if m.config.poll_interval_secs > 1 {
-                                        m.config.poll_interval_secs -= 1;
-                                        m.config.save().ok();
-                                    }
-                                },
-                            )),
+                            .child(div().h(px(1.)).bg(rgb(theme::BORDER_SUBTLE)).my(px(4.)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(field_label("OAuth sign-in"))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(format!("Redirect URI: {}", redirect)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(div().flex_1().child(self.client_input.clone()))
+                                            .child(div().w(px(96.)).child(self.port_input.clone()))
+                                            .child(action_button(
+                                                cx,
+                                                self.model.clone(),
+                                                "save-oauth",
+                                                "Save",
+                                                {
+                                                    let client_value = client_value.clone();
+                                                    let port_value = port_value.clone();
+                                                    move |m| {
+                                                        let cid = client_value.trim().to_string();
+                                                        let port = port_value
+                                                            .trim()
+                                                            .parse::<u16>()
+                                                            .ok()
+                                                            .filter(|p| *p >= 1024);
+                                                        let Some(port) = port else {
+                                                            m.login_status =
+                                                                "Loopback port must be >= 1024."
+                                                                    .into();
+                                                            return;
+                                                        };
+                                                        let rt = AppModel::rt();
+                                                        rt.block_on(async {
+                                                            let mut g = m.auth.store.lock().await;
+                                                            g.client_id = if cid.is_empty() {
+                                                                None
+                                                            } else {
+                                                                Some(cid.clone())
+                                                            };
+                                                            g.loopback_port = port;
+                                                            g.save().ok();
+                                                        });
+                                                        m.client_id = cid;
+                                                        m.loopback_port = port;
+                                                        m.login_status = format!(
+                                                            "OAuth settings saved. URI: {}",
+                                                            redirect_uri(port)
+                                                        );
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(8.))
+                                            .child(action_button(
+                                                cx,
+                                                self.model.clone(),
+                                                "sign-in-pkce",
+                                                "Sign in with browser",
+                                                {
+                                                    let client_value = client_value.clone();
+                                                    let port_value = port_value.clone();
+                                                    move |m| {
+                                                        let cid = client_value.trim().to_string();
+                                                        let port = port_value
+                                                            .trim()
+                                                            .parse::<u16>()
+                                                            .ok()
+                                                            .filter(|p| *p >= 1024);
+                                                        let Some(port) = port else {
+                                                            m.login_status =
+                                                                "Set a valid loopback port and client ID first."
+                                                                    .into();
+                                                            return;
+                                                        };
+                                                        if cid.is_empty() {
+                                                            m.login_status =
+                                                                "Set your Refract OAuth client ID first."
+                                                                    .into();
+                                                            return;
+                                                        }
+                                                        let rt = AppModel::rt();
+                                                        rt.block_on(async {
+                                                            let mut g = m.auth.store.lock().await;
+                                                            g.client_id = Some(cid.clone());
+                                                            g.loopback_port = port;
+                                                            g.save().ok();
+                                                        });
+                                                        m.client_id = cid.clone();
+                                                        m.loopback_port = port;
+                                                        let (tx, rx) = std::sync::mpsc::channel();
+                                                        m.pkce_rx = Some(rx);
+                                                        m.login_status =
+                                                            "Waiting for approval in browser…"
+                                                                .into();
+                                                        std::thread::spawn(move || {
+                                                            let res = pkce_login_blocking(&cid, port);
+                                                            let _ = tx.send(res);
+                                                        });
+                                                    }
+                                                },
+                                            ))
+                                            .child(action_button(
+                                                cx,
+                                                self.model.clone(),
+                                                "sign-in-device",
+                                                "Device code",
+                                                {
+                                                    let client_value = client_value.clone();
+                                                    move |m| {
+                                                        let cid = client_value.trim().to_string();
+                                                        if cid.is_empty() {
+                                                            m.login_status =
+                                                                "Set your Refract OAuth client ID first."
+                                                                    .into();
+                                                            return;
+                                                        }
+                                                        let rt = AppModel::rt();
+                                                        rt.block_on(async {
+                                                            let mut g = m.auth.store.lock().await;
+                                                            g.client_id = Some(cid.clone());
+                                                            g.loopback_port = m.loopback_port;
+                                                            g.save().ok();
+                                                        });
+                                                        m.client_id = cid.clone();
+                                                        if m.device_rx.is_some() {
+                                                            m.login_status =
+                                                                "Device sign-in already starting…"
+                                                                    .into();
+                                                            return;
+                                                        }
+                                                        let (tx, rx) = std::sync::mpsc::channel();
+                                                        m.device_rx = Some(rx);
+                                                        m.login_status =
+                                                            "Requesting device code…".into();
+                                                        std::thread::spawn(move || {
+                                                            let rt = tokio::runtime::Runtime::new()
+                                                                .unwrap();
+                                                            let _ = tx.send(
+                                                                rt.block_on(device_start(&cid)),
+                                                            );
+                                                        });
+                                                    }
+                                                },
+                                            ))
+                                            .children(has_auth.then(|| {
+                                                action_button(
+                                                    cx,
+                                                    self.model.clone(),
+                                                    "sign-out",
+                                                    "Sign out",
+                                                    |m| {
+                                                        m.set_auth(None, None);
+                                                        m.device = None;
+                                                        m.pkce_rx = None;
+                                                        m.login_status = "Signed out.".into();
+                                                    },
+                                                )
+                                            })),
+                                    ),
+                            )
+                            .children((!login_status.is_empty()).then(|| {
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(login_status)
+                            }))
+                            .children(device_info.map(|(code, uri)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .p(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(theme::ACCENT_TINT))
+                                    .border_1()
+                                    .border_color(rgb(theme::ACCENT))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                                    .child(format!("Code: {}", code)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                                    .child(uri),
+                                            ),
+                                    )
+                                    .child(action_button(
+                                        cx,
+                                        self.model.clone(),
+                                        "cancel-device",
+                                        "Cancel",
+                                        |m| {
+                                            m.device = None;
+                                            m.login_status = "Device sign-in cancelled.".into();
+                                        },
+                                    ))
+                            })),
                     )
+                    // Tracking & Cache section
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(div().text_sm().text_color(rgb(0xa6adc8)).child(format!(
-                                "Cache: {} games (last refresh: {})",
-                                cache_count, last_refresh
-                            )))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "refresh-cache",
-                                "Refresh now",
-                                |m| {
-                                    if m.refresh_rx.is_some() {
-                                        m.status_msg = "Cache refresh already running…".into();
-                                        return;
-                                    }
-                                    let (tx, rx) = std::sync::mpsc::channel();
-                                    m.refresh_rx = Some(rx);
-                                    m.status_msg = "Refreshing Discord cache…".into();
-                                    std::thread::spawn(move || {
-                                        let rt = tokio::runtime::Runtime::new().unwrap();
-                                        let _ = tx.send(rt.block_on(fetch_games()));
-                                    });
-                                },
-                            )),
+                        section_card()
+                            .child(section_title("Tracking & Cache"))
+                            .child(setting_row(
+                                "Process poll interval",
+                                "How often Gintoki checks running games.",
+                                stepper_control(
+                                    cx,
+                                    self.model.clone(),
+                                    "poll",
+                                    format!("{}s", poll_secs),
+                                    |m| {
+                                        if m.config.poll_interval_secs > 1 {
+                                            m.config.poll_interval_secs -= 1;
+                                            m.config.save().ok();
+                                        }
+                                    },
+                                    |m| {
+                                        m.config.poll_interval_secs =
+                                            m.config.poll_interval_secs.saturating_add(1);
+                                        m.config.save().ok();
+                                    },
+                                ),
+                            ))
+                            .child(setting_row(
+                                "Discord game list refresh",
+                                "Refresh interval for auto-detection database.",
+                                stepper_control(
+                                    cx,
+                                    self.model.clone(),
+                                    "days",
+                                    format!("{}d", days),
+                                    |m| {
+                                        if m.config.discord_refresh_days > 1 {
+                                            m.config.discord_refresh_days -= 1;
+                                            m.config.save().ok();
+                                        }
+                                    },
+                                    |m| {
+                                        m.config.discord_refresh_days =
+                                            m.config.discord_refresh_days.saturating_add(1);
+                                        m.config.save().ok();
+                                    },
+                                ),
+                            ))
+                            .child(div().h(px(1.)).bg(rgb(theme::BORDER_SUBTLE)).my(px(2.)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                                    .child(format!("{} games cached", cache_count)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(theme::TEXT_MUTED))
+                                                    .child(format!("Last updated: {}", last_refresh)),
+                                            ),
+                                    )
+                                    .child(icon_action_button(
+                                        cx,
+                                        self.model.clone(),
+                                        "refresh-cache",
+                                        ui_icons::REFRESH,
+                                        "Refresh now",
+                                        |m| {
+                                            if m.refresh_rx.is_some() {
+                                                m.set_notice(
+                                                    "Cache refresh already running…",
+                                                    false,
+                                                );
+                                                return;
+                                            }
+                                            let (tx, rx) = std::sync::mpsc::channel();
+                                            m.refresh_rx = Some(rx);
+                                            m.set_notice("Refreshing Discord game list…", false);
+                                            std::thread::spawn(move || {
+                                                let rt = tokio::runtime::Runtime::new().unwrap();
+                                                let _ = tx.send(rt.block_on(fetch_games()));
+                                            });
+                                        },
+                                    )),
+                            )
+                            .children((!last_seen.is_empty()).then(|| {
+                                div()
+                                    .p(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(theme::BG_RAISED))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(format!("Last scan: {}", last_seen))
+                            })),
+                    )
+                    // Data & Rules section
+                    .child(
+                        section_card()
+                            .child(section_title("Data & Game Rules"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(icon_action_button(
+                                        cx,
+                                        self.model.clone(),
+                                        "export",
+                                        ui_icons::DOWNLOAD,
+                                        "Export CSV",
+                                        |m| {
+                                            let dest = crate::config::data_dir()
+                                                .join("sessions_export.csv");
+                                            let path_str = dest.to_string_lossy().to_string();
+                                            let res = m
+                                                .storage
+                                                .export_csv(&path_str)
+                                                .map(|n| {
+                                                    format!("Exported {} sessions to {}", n, path_str)
+                                                })
+                                                .unwrap_or_else(|e| format!("Export failed: {}", e));
+                                            m.export_status = res;
+                                        },
+                                    ))
+                                    .child(icon_action_button(
+                                        cx,
+                                        self.model.clone(),
+                                        "add-game-settings",
+                                        ui_icons::FOLDER,
+                                        "Add game folder",
+                                        |m| {
+                                            start_add_game_flow(m);
+                                        },
+                                    )),
+                            )
+                            .children((!export_status.is_empty()).then(|| {
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(export_status)
+                            }))
+                            .children((!rules.is_empty()).then(|| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .pt(px(6.))
+                                    .child(field_label("Manual folder mappings"))
+                                    .children(rules.iter().map(|r| {
+                                        let id = r.id;
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.))
+                                            .px(px(12.))
+                                            .py(px(8.))
+                                            .rounded(px(8.))
+                                            .bg(rgb(theme::BG_RAISED))
+                                            .border_1()
+                                            .border_color(rgb(theme::BORDER_SUBTLE))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                                            .truncate()
+                                                            .child(r.game_name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(theme::TEXT_MUTED))
+                                                            .truncate()
+                                                            .child(r.folder.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "remove-rule-{}",
+                                                        id
+                                                    )))
+                                                    .size(px(28.))
+                                                    .rounded(px(7.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(theme::DANGER_BG)))
+                                                    .tooltip(tooltip_view("Remove rule"))
+                                                    .child(svg_icon(
+                                                        ui_icons::TRASH,
+                                                        14.0,
+                                                        theme::DANGER,
+                                                    ))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.model.update(cx, |m, cx| {
+                                                            m.storage.remove_rule(id).ok();
+                                                            m.reload_rules();
+                                                            m.reload_summaries();
+                                                            cx.notify();
+                                                        });
+                                                    })),
+                                            )
+                                    }))
+                            })),
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_4()
-                    .rounded_xl()
-                    .bg(rgb(0x181825))
-                    .border_1()
-                    .border_color(rgb(0x313244))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Data & Rules"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "export",
-                                "Export sessions CSV",
-                                |m| {
-                                    let dest =
-                                        crate::config::data_dir().join("sessions_export.csv");
-                                    let path_str = dest.to_string_lossy().to_string();
-                                    let res = m
-                                        .storage
-                                        .export_csv(&path_str)
-                                        .map(|n| format!("Exported {} rows to {}", n, path_str))
-                                        .unwrap_or_else(|e| format!("Export failed: {}", e));
-                                    m.export_status = res;
-                                },
-                            ))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                "add-game-settings",
-                                "+ Add game folder",
-                                |m| {
-                                    start_add_game_flow(m);
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0xa6adc8))
-                            .child(export_status),
-                    )
-                    .children(rules.iter().map(|r| {
-                        let label = format!("{} — {}", r.game_name, r.folder);
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .py_1()
-                            .child(div().text_sm().child(label))
-                            .child(action_button(
-                                cx,
-                                self.model.clone(),
-                                SharedString::from(format!("remove-rule-{}", r.id)),
-                                "Remove",
-                                {
-                                    let id = r.id;
-                                    move |m| {
-                                        m.storage.remove_rule(id).ok();
-                                        m.reload_rules();
-                                        m.reload_summaries();
-                                    }
-                                },
-                            ))
-                    })),
             )
             .into_any_element()
     }
 
     fn render_add_game(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (add_folder, add_status, library_games) = {
+        let (add_folder, add_exe, add_status, library_games) = {
             let m = self.model.read(cx);
             (
                 m.add_folder.clone(),
+                m.add_exe.clone(),
                 m.add_status.clone(),
                 m.library_games.clone(),
             )
         };
+        let query = self.add_search_input.read(cx).value().trim().to_lowercase();
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (i, g) in library_games.iter().enumerate() {
-            let title = match g.year {
-                Some(y) => format!("{} ({})", g.title, y),
-                None => g.title.clone(),
-            };
+            if !query.is_empty() && !g.title.to_lowercase().contains(&query) {
+                continue;
+            }
             let folder = add_folder.clone();
+            let exe = add_exe.clone();
             let rid = g.refract_id.clone();
             let gname = g.title.clone();
+            let year = g.year;
             rows.push(
                 div()
                     .id(SharedString::from(format!("pick-game-{}", i)))
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(0x181825))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme::BG_SURFACE))
                     .border_1()
-                    .border_color(rgb(0x313244))
+                    .border_color(rgb(theme::BORDER_SUBTLE))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x2a2b3c)))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                    .hover(|s| {
+                        s.bg(rgb(theme::BG_HOVER))
+                            .border_color(rgb(theme::ACCENT))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(g.title.clone()),
+                            )
+                            .children(year.map(|y| {
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(format!("{}", y))
+                            })),
+                    )
+                    .child(svg_icon(ui_icons::PLUS, 14.0, theme::TEXT_MUTED))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.model.update(cx, |m, cx| {
-                            if let Err(e) = m.storage.add_rule(&folder, &gname, Some(&rid)) {
+                            if let Err(e) =
+                                m.storage.add_rule(&folder, &gname, Some(&rid), exe.as_deref())
+                            {
                                 m.add_status = format!("Failed to save rule: {}", e);
                                 cx.notify();
                                 return;
                             }
                             m.reload_rules();
                             m.reload_summaries();
-                            m.status_msg = format!("Added game rule: {} → {}", gname, folder);
+                            m.set_notice(format!("Added {}", gname), false);
                             m.view = ViewMode::Home;
                             cx.notify();
                         });
@@ -1733,43 +2750,53 @@ impl GintokiView {
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
             .flex_1()
+            .gap(px(12.))
+            .p(px(20.))
+            .overflow_hidden()
+            .children((!add_folder.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme::BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .child(svg_icon(ui_icons::FOLDER, 14.5, theme::ACCENT))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .truncate()
+                            .child(add_folder),
+                    )
+            }))
             .child(
                 div()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Add game"),
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(add_status),
             )
-            .child(div().text_sm().child(format!("Folder: {}", add_folder)))
-            .child(div().text_sm().text_color(rgb(0xa6adc8)).child(add_status))
+            .children((!library_games.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(svg_icon(ui_icons::SEARCH, 14.5, theme::TEXT_MUTED))
+                    .child(div().flex_1().child(self.add_search_input.clone()))
+            }))
             .child(
                 div()
                     .id("library-list")
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(px(6.))
                     .overflow_y_scroll()
                     .flex_1()
                     .children(rows),
-            )
-            .child(
-                div()
-                    .id("back-home")
-                    .px_4()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(rgb(0x313244))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x45475a)))
-                    .child("Back to Home")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model.update(cx, |m, cx| {
-                            m.view = ViewMode::Home;
-                            cx.notify();
-                        });
-                    })),
             )
             .into_any_element()
     }
@@ -1779,6 +2806,7 @@ fn start_add_game_flow(m: &mut AppModel) {
     if !m.has_auth {
         m.add_status = "Sign in to Refract (or save an API key) in Settings first.".into();
         m.add_folder.clear();
+        m.add_exe = None;
         m.library_games.clear();
         m.view = ViewMode::AddGame;
         return;
@@ -1791,7 +2819,7 @@ fn start_add_game_flow(m: &mut AppModel) {
     m.add_folder.clear();
     m.add_exe = None;
     m.library_games.clear();
-    m.add_status = "Choose the game folder in the dialog…".into();
+    m.add_status = "Choose the game folder in the file dialog…".into();
     m.view = ViewMode::AddGame;
     let auth = m.auth.clone();
     std::thread::spawn(move || {
@@ -1816,70 +2844,182 @@ fn start_add_game_flow(m: &mut AppModel) {
     });
 }
 
-fn game_icon_element(path: Option<PathBuf>, name: &str, size: f32) -> AnyElement {
-    if let Some(p) = path {
-        return img(p)
-            .size(px(size))
-            .rounded_md()
-            .with_fallback({
-                let n = name.to_string();
-                move || monogram_badge(&n, size)
-            })
-            .into_any_element();
-    }
-    monogram_badge(name, size)
+fn section_card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .p(px(18.))
+        .rounded(px(12.))
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
 }
 
-fn monogram_badge(name: &str, size: f32) -> AnyElement {
+fn section_title(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT_PRIMARY))
+        .child(text)
+}
+
+fn field_label(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::TEXT_SECONDARY))
+        .child(text)
+}
+
+fn setting_row(
+    title: &'static str,
+    subtitle: &'static str,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(subtitle),
+                ),
+        )
+        .child(control)
+}
+
+fn stepper_control(
+    cx: &mut Context<GintokiView>,
+    model: Entity<AppModel>,
+    id_prefix: &'static str,
+    value: String,
+    on_dec: impl Fn(&mut AppModel) + 'static,
+    on_inc: impl Fn(&mut AppModel) + 'static,
+) -> impl IntoElement {
+    let m_dec = model.clone();
+    let m_inc = model;
+    div()
+        .flex()
+        .items_center()
+        .rounded(px(8.))
+        .bg(rgb(theme::BG_RAISED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .id(SharedString::from(format!("{}-dec", id_prefix)))
+                .size(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded_l(px(7.))
+                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                .child(svg_icon(ui_icons::MINUS, 13.0, theme::TEXT_SECONDARY))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    m_dec.update(cx, |m, cx| {
+                        on_dec(m);
+                        cx.notify();
+                    });
+                })),
+        )
+        .child(
+            div()
+                .min_w(px(40.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .child(value),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{}-inc", id_prefix)))
+                .size(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded_r(px(7.))
+                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                .child(svg_icon(ui_icons::PLUS, 13.0, theme::TEXT_SECONDARY))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    m_inc.update(cx, |m, cx| {
+                        on_inc(m);
+                        cx.notify();
+                    });
+                })),
+        )
+}
+
+fn game_icon_element(path: Option<PathBuf>, name: &str, icon_size: f32) -> AnyElement {
+    let radius = (icon_size * 0.22).round().max(6.0);
+    if let Some(p) = path {
+        return div()
+            .size(px(icon_size))
+            .rounded(px(radius))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .overflow_hidden()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(p)
+                    .size(px(icon_size - 4.0))
+                    .rounded(px((radius - 2.0).max(4.0)))
+                    .with_fallback({
+                        let n = name.to_string();
+                        move || monogram_badge(&n, icon_size)
+                    }),
+            )
+            .into_any_element();
+    }
+    monogram_badge(name, icon_size)
+}
+
+fn monogram_badge(name: &str, icon_size: f32) -> AnyElement {
     let initial = name
         .chars()
         .find(|c| c.is_alphanumeric())
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "?".to_string());
+    let radius = (icon_size * 0.22).round().max(6.0);
     div()
-        .size(px(size))
-        .rounded_md()
-        .bg(rgb(0x313244))
+        .size(px(icon_size))
+        .rounded(px(radius))
+        .flex_shrink_0()
+        .bg(rgb(theme::ACCENT_TINT))
+        .border_1()
+        .border_color(rgb(0x27405c))
         .flex()
         .items_center()
         .justify_center()
-        .text_color(rgb(0x89b4fa))
+        .text_color(rgb(theme::ACCENT))
         .font_weight(FontWeight::BOLD)
-        .text_sm()
+        .text_size(px((icon_size * 0.38).round()))
         .child(initial)
         .into_any_element()
-}
-
-fn tab_button(
-    cx: &mut Context<GintokiView>,
-    model: Entity<AppModel>,
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&mut AppModel) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_4()
-        .py_2()
-        .rounded_lg()
-        .bg(if active { rgb(0x313244) } else { rgb(0x181825) })
-        .text_color(if active { rgb(0x89b4fa) } else { rgb(0xa6adc8) })
-        .font_weight(if active {
-            FontWeight::BOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_sm()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x2a2b3c)))
-        .child(label)
-        .on_click(cx.listener(move |_, _, _, cx| {
-            model.update(cx, |m, cx| {
-                on_click(m);
-                cx.notify();
-            });
-        }))
 }
 
 fn action_button(
@@ -1891,15 +3031,54 @@ fn action_button(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px_3()
-        .py_2()
-        .rounded_lg()
-        .bg(rgb(0x313244))
-        .hover(|s| s.bg(rgb(0x45475a)))
+        .px(px(12.))
+        .h(px(34.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(rgb(theme::BG_RAISED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_STRONG))
+        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
         .cursor_pointer()
-        .text_color(rgb(0xcdd6f4))
-        .text_sm()
+        .text_color(rgb(theme::TEXT_PRIMARY))
+        .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
+        .child(label.into())
+        .on_click(cx.listener(move |_, _, _, cx| {
+            model.update(cx, |m, cx| {
+                on_click(m);
+                cx.notify();
+            });
+        }))
+}
+
+fn icon_action_button(
+    cx: &mut Context<GintokiView>,
+    model: Entity<AppModel>,
+    id: impl Into<ElementId>,
+    icon: &'static [u8],
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&mut AppModel) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(12.))
+        .h(px(34.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(rgb(theme::BG_RAISED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_STRONG))
+        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+        .cursor_pointer()
+        .text_color(rgb(theme::TEXT_PRIMARY))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .child(svg_icon(icon, 14.0, theme::TEXT_SECONDARY))
         .child(label.into())
         .on_click(cx.listener(move |_, _, _, cx| {
             model.update(cx, |m, cx| {
@@ -1918,55 +3097,6 @@ fn main() {
 
     let (sync_tx, sync_rx_worker) = std::sync::mpsc::channel::<SyncRequest>();
     let (sync_result_tx, sync_rx) = std::sync::mpsc::channel::<SyncResult>();
-
-    // Background sync worker
-    let auth_store = AuthStore::load();
-    let worker_auth = RefractAuth::new(auth_store);
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let target = RefractTarget::new(worker_auth);
-        while let Ok(req) = sync_rx_worker.recv() {
-            let res = rt.block_on(async {
-                let ctx = GameContext {
-                    discord_id: req.game_key.clone(),
-                    name: req.game_name.clone(),
-                    steam_ids: req.steam_ids.clone(),
-                    refract_id: req.refract_id.clone(),
-                };
-                let Some(tid) = target.find_game(&ctx).await? else {
-                    return Ok::<_, anyhow::Error>(
-                        "Game not found in Refract catalogue".to_string(),
-                    );
-                };
-                match target.lookup_library(&tid).await? {
-                    LibraryLookup::NotInLibrary => {
-                        Ok("Game not in Refract library (left untouched)".to_string())
-                    }
-                    LibraryLookup::InLibrary(play_state) => {
-                        let (current_mins, platform_ids, first_entry) = match play_state {
-                            Some(ps) => (ps.playtime_minutes, Some(ps.platform_ids), false),
-                            None => (0, None, true),
-                        };
-                        let new_total = current_mins.saturating_add(req.minutes);
-                        target
-                            .update_playtime(&tid, new_total, platform_ids, first_entry)
-                            .await?;
-                        Ok(format!("Synced {}m (total {}m)", req.minutes, new_total))
-                    }
-                }
-            });
-            let (success, message) = match res {
-                Ok(msg) => (true, msg),
-                Err(e) => (false, e.to_string()),
-            };
-            let _ = sync_result_tx.send(SyncResult {
-                session_id: req.session_id,
-                target: "refract".to_string(),
-                success,
-                message,
-            });
-        }
-    });
 
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -1995,11 +3125,64 @@ fn main() {
             ]);
 
             let model = cx.new(|_| AppModel::new(sync_tx, sync_rx));
+            let worker_auth = model.read(cx).auth.clone();
+            // Background sync worker shares the exact same RefractAuth store as AppModel
+            // so rotated OAuth tokens and sign-in/sign-out updates stay in sync.
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let target = RefractTarget::new(worker_auth);
+                while let Ok(req) = sync_rx_worker.recv() {
+                    let res = rt.block_on(async {
+                        let ctx = GameContext {
+                            discord_id: req.game_key.clone(),
+                            name: req.game_name.clone(),
+                            steam_ids: req.steam_ids.clone(),
+                            refract_id: req.refract_id.clone(),
+                        };
+                        let Some(tid) = target.find_game(&ctx).await? else {
+                            return Ok::<_, anyhow::Error>(
+                                "Game not found in Refract catalogue".to_string(),
+                            );
+                        };
+                        match target.lookup_library(&tid).await? {
+                            LibraryLookup::NotInLibrary => {
+                                Ok("Game not in Refract library (left untouched)".to_string())
+                            }
+                            LibraryLookup::InLibrary(play_state) => {
+                                let (current_mins, platform_ids, first_entry) = match play_state {
+                                    Some(ps) => (ps.playtime_minutes, Some(ps.platform_ids), false),
+                                    None => (0, None, true),
+                                };
+                                let new_total = current_mins.saturating_add(req.minutes);
+                                target
+                                    .update_playtime(&tid, new_total, platform_ids, first_entry)
+                                    .await?;
+                                Ok(format!("Synced {}m (total {}m)", req.minutes, new_total))
+                            }
+                        }
+                    });
+                    let (success, auth_expired, message) = match res {
+                        Ok(msg) => (true, false, msg),
+                        Err(e) => {
+                            let expired = e.downcast_ref::<AuthExpiredError>().is_some();
+                            (false, expired, e.to_string())
+                        }
+                    };
+                    let _ = sync_result_tx.send(SyncResult {
+                        session_id: req.session_id,
+                        target: "refract".to_string(),
+                        success,
+                        auth_expired,
+                        message,
+                    });
+                }
+            });
             let model_for_view = model.clone();
-            let bounds = Bounds::centered(None, size(px(720.0), px(580.0)), cx);
+            let bounds = Bounds::centered(None, size(px(880.0), px(620.0)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(540.0), px(460.0))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Gintoki".into()),
                         ..Default::default()
@@ -2057,9 +3240,15 @@ fn main() {
                             while let Ok(res) = m.sync_rx.try_recv() {
                                 if res.success {
                                     let _ = m.storage.mark_synced(res.session_id, &res.target);
-                                    m.status_msg = format!("Refract: {}", res.message);
+                                    m.set_notice(format!("Refract: {}", res.message), false);
+                                } else if res.auth_expired {
+                                    m.has_auth = false;
+                                    m.signed_in = "Session expired — sign in again".into();
+                                    m.set_auth_expired_notice(
+                                        "Refract session expired — sign in again to sync.",
+                                    );
                                 } else {
-                                    m.status_msg = format!("Refract sync error: {}", res.message);
+                                    m.set_notice(format!("Refract sync error: {}", res.message), true);
                                 }
                                 m.reload_summaries();
                                 changed = true;
@@ -2085,8 +3274,7 @@ fn main() {
                                         match result {
                                             Ok(games) => {
                                                 m.add_status = format!(
-                                                    "Which Refract game is in {}? ({} in library)",
-                                                    m.add_folder,
+                                                    "Pick the Refract game matching this folder ({} in library).",
                                                     games.len()
                                                 );
                                                 m.library_games = games;
@@ -2116,25 +3304,31 @@ fn main() {
                                         m.refresh_rx = None;
                                         match m.cache.apply_fetched(games, &mut m.config) {
                                             Ok(_) => {
-                                                m.status_msg = format!(
-                                                    "Cache refreshed: {} games",
-                                                    m.cache.games.len()
+                                                m.set_notice(
+                                                    format!(
+                                                        "Discord cache refreshed ({} games)",
+                                                        m.cache.games.len()
+                                                    ),
+                                                    false,
                                                 );
                                             }
                                             Err(e) => {
-                                                m.status_msg = format!("Refresh failed: {}", e)
+                                                m.set_notice(
+                                                    format!("Cache refresh failed: {}", e),
+                                                    true,
+                                                );
                                             }
                                         }
                                         changed = true;
                                     }
                                     Ok(Err(e)) => {
                                         m.refresh_rx = None;
-                                        m.status_msg = format!("Refresh failed: {}", e);
+                                        m.set_notice(format!("Cache refresh failed: {}", e), true);
                                         changed = true;
                                     }
                                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                                         m.refresh_rx = None;
-                                        m.status_msg = "Refresh failed.".into();
+                                        m.set_notice("Cache refresh failed.", true);
                                         changed = true;
                                     }
                                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -2189,13 +3383,13 @@ fn main() {
                                     }
                                     Ok(Err(e)) => {
                                         m.pkce_rx = None;
-                                        m.login_status = format!("Browser sign in failed: {}", e);
+                                        m.login_status = format!("Browser sign-in failed: {}", e);
                                         changed = true;
                                     }
                                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                                         m.pkce_rx = None;
                                         m.login_status =
-                                            "Browser sign in failed (worker stopped)".into();
+                                            "Browser sign-in failed (worker stopped).".into();
                                         changed = true;
                                     }
                                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -2238,7 +3432,7 @@ fn main() {
                                         Ok(DevicePoll::Failed(e)) => {
                                             m.device = None;
                                             m.login_status =
-                                                format!("Device sign in failed: {}", e);
+                                                format!("Device sign-in failed: {}", e);
                                             changed = true;
                                         }
                                         Err(e) => {
@@ -2286,7 +3480,7 @@ fn main() {
                                     match m.match_process(name, path.as_deref()) {
                                         Some(Ok(info)) => {
                                             match_note = Some(format!(
-                                                "{} → {} [{}]",
+                                                "{} -> {} [{}]",
                                                 name, info.name, info.reason
                                             ));
                                             matched = Some(info);
@@ -2330,32 +3524,44 @@ fn main() {
                                     },
                                 };
 
+                                m.last_matched = matched.clone();
+
+                                // If the user explicitly stopped a game, wait until it exits before
+                                // clearing suppression so polling doesn't immediately restart it.
+                                if let Some(ref sup_key) = m.suppressed_game_key {
+                                    if matched.as_ref().is_none_or(|info| &info.id != sup_key) {
+                                        m.suppressed_game_key = None;
+                                        m.suppressed_game_name = None;
+                                    }
+                                }
+
                                 let current_key = m.active.as_ref().map(|a| a.game_key.clone());
-                                let current_paused = m.active.as_ref().is_some_and(|a| a.paused);
                                 match (matched, current_key) {
                                     (Some(info), Some(key)) if info.id == key => {
-                                        // Same game running; if it was paused because process exited, resume
-                                        if current_paused {
-                                            if let Some(ref mut act) = m.active {
-                                                act.paused = false;
-                                                act.last_tick = Instant::now();
-                                                m.status_msg =
-                                                    format!("Resumed tracking {}", act.name);
-                                            }
-                                        }
+                                        // Same game is still running: preserve manual pause state!
                                     }
                                     (Some(info), Some(_)) => {
-                                        // Different game
+                                        // Switched to a different game
                                         m.finalize_active(true);
+                                        m.suppressed_game_key = None;
+                                        m.suppressed_game_name = None;
+                                        let name = info.name.clone();
                                         m.start_active(info);
+                                        m.set_notice(format!("Tracking {}", name), false);
                                     }
                                     (Some(info), None) => {
-                                        m.start_active(info);
+                                        if m.suppressed_game_key.as_deref()
+                                            != Some(info.id.as_str())
+                                        {
+                                            let name = info.name.clone();
+                                            m.start_active(info);
+                                            m.set_notice(format!("Tracking {}", name), false);
+                                        }
                                     }
                                     (None, Some(_)) => {
                                         // Game exited
                                         m.finalize_active(true);
-                                        m.status_msg = "Game closed. Session saved.".into();
+                                        m.set_notice("Game closed. Session saved.", false);
                                     }
                                     (None, None) => {}
                                 }

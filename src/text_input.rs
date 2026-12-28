@@ -2,10 +2,10 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Keystroke, LayoutId,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+    fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::*;
 
@@ -543,10 +543,10 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 1., 0.35))
+            (input.placeholder.clone(), rgb(0x748196).into())
         } else if input.masked {
             (
-                "*".repeat(content.chars().count()).into(),
+                "•".repeat(content.chars().count()).into(),
                 style.color,
             )
         } else {
@@ -601,9 +601,9 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
+                        size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    gpui::blue(),
+                    rgb(0x8cc5f8),
                 )),
             )
         } else {
@@ -619,7 +619,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x3311ff30),
+                    rgba(0x8cc5f838),
                 )),
                 None,
             )
@@ -675,7 +675,8 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus_handle.is_focused(window);
         div()
             .flex()
             .key_context("TextInput")
@@ -698,16 +699,24 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .line_height(px(20.))
-            .text_size(px(15.))
+            .line_height(px(18.))
+            .text_size(px(13.5))
             .child(
                 div()
-                    .h(px(20. + 6. * 2.))
+                    .flex()
+                    .items_center()
+                    .h(px(34.))
                     .w_full()
-                    .p(px(6.))
-                    .rounded_md()
-                    .bg(rgb(0x313244))
-                    .text_color(rgb(0xcdd6f4))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(0x1b202a))
+                    .border_1()
+                    .border_color(if is_focused {
+                        rgb(0x8cc5f8)
+                    } else {
+                        rgb(0x2a3342)
+                    })
+                    .text_color(rgb(0xeef2f7))
                     .child(TextElement { input: cx.entity() }),
             )
     }

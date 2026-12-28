@@ -13,6 +13,19 @@ const TOKEN_URL: &str = "https://getrefract.app/api/auth/oauth2/token";
 const DEVICE_CODE_URL: &str = "https://getrefract.app/api/auth/device/code";
 const DEVICE_VERIFY_URL: &str = "https://getrefract.app/device";
 
+/// Returned when Refract rejects a refresh token with `invalid_grant`, meaning
+/// the user must sign in again.
+#[derive(Debug)]
+pub struct AuthExpiredError;
+
+impl std::fmt::Display for AuthExpiredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Refract session expired. Sign in again in Settings.")
+    }
+}
+
+impl std::error::Error for AuthExpiredError {}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OAuthTokens {
     pub access_token: String,
@@ -125,7 +138,17 @@ impl RefractAuth {
         }
         if let Some(rt) = o.refresh_token.clone() {
             let client_id = s.client_id.clone().ok_or_else(|| anyhow::anyhow!("missing client id"))?;
-            let new = refresh_token(&client_id, &rt).await?;
+            let new = match refresh_token(&client_id, &rt).await {
+                Ok(tokens) => tokens,
+                Err(e) if e.downcast_ref::<AuthExpiredError>().is_some() => {
+                    // Clear the revoked/expired OAuth token while preserving client_id & port.
+                    s.oauth = None;
+                    s.username = None;
+                    s.save().ok();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             s.oauth = Some(new.clone());
             s.save().ok();
             return Ok(new.access_token);
@@ -233,6 +256,9 @@ pub async fn refresh_token(client_id: &str, refresh: &str) -> anyhow::Result<OAu
     let status = resp.status();
     let v: serde_json::Value = resp.json().await?;
     if !status.is_success() {
+        if v.get("error").and_then(|e| e.as_str()) == Some("invalid_grant") {
+            return Err(AuthExpiredError.into());
+        }
         anyhow::bail!("token refresh failed: {}", v);
     }
     let mut tokens = parse_tokens(&v)?;
