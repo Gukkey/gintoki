@@ -14,6 +14,9 @@ pub struct DiscordGame {
     /// Launcher executable relative paths for the current OS.
     #[serde(default)]
     pub launchers: Vec<String>,
+    /// Discord CDN icon hash (`https://cdn.discordapp.com/app-icons/{id}/{icon_hash}.png`).
+    #[serde(default)]
+    pub icon_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,7 +27,7 @@ struct CacheFile {
     games: Vec<DiscordGame>,
 }
 
-const CACHE_FORMAT: u32 = 2;
+const CACHE_FORMAT: u32 = 3;
 
 struct ExeEntry {
     game: usize,
@@ -132,6 +135,13 @@ fn basename(entry: &str) -> String {
 
 fn normalize_path(p: &str) -> String {
     p.replace('/', "\\").to_lowercase()
+}
+
+pub fn normalize_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 impl DiscordCache {
@@ -299,6 +309,38 @@ impl DiscordCache {
         ProcessMatch::None
     }
 
+    pub fn game_by_id(&self, id: &str) -> Option<&DiscordGame> {
+        self.games.iter().find(|g| g.id == id)
+    }
+
+    /// Find a Discord entry by normalized title (for manually added rules).
+    pub fn game_by_title(&self, title: &str) -> Option<&DiscordGame> {
+        let norm = normalize_title(title);
+        if norm.is_empty() {
+            return None;
+        }
+        self.games
+            .iter()
+            .find(|g| normalize_title(&g.name) == norm)
+            .or_else(|| {
+                self.games.iter().find(|g| {
+                    let gn = normalize_title(&g.name);
+                    gn.contains(&norm) || norm.contains(&gn)
+                })
+            })
+    }
+
+    /// Steam IDs associated with a game key or title.
+    pub fn steam_ids_for(&self, key: &str, name: &str) -> Vec<String> {
+        if let Some(g) = self.game_by_id(key) {
+            return g.steam_ids.clone();
+        }
+        if let Some(g) = self.game_by_title(name) {
+            return g.steam_ids.clone();
+        }
+        Vec::new()
+    }
+
     /// Folder + name fallback for builds whose exe filename differs from Discord's entry.
     fn lookup_folder_fallback(&self, exe_name: &str, path_norm: &str) -> Option<ProcessMatch<'_>> {
         let (parent, _file) = path_norm.rsplit_once('\\')?;
@@ -391,8 +433,19 @@ pub async fn fetch_games() -> anyhow::Result<Vec<DiscordGame>> {
                 }
             }
         }
+        let icon_hash = item
+            .get("icon_hash")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         if !id.is_empty() && !name.is_empty() {
-            games.push(DiscordGame { id, name, steam_ids, executables, launchers });
+            games.push(DiscordGame {
+                id,
+                name,
+                steam_ids,
+                executables,
+                launchers,
+                icon_hash,
+            });
         }
     }
     Ok(games)

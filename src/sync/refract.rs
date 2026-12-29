@@ -6,6 +6,7 @@ use serde_json::Value;
 #[derive(Debug, Clone)]
 pub struct LibraryGame {
     pub refract_id: String,
+    pub rmdb_id: Option<String>,
     pub title: String,
     pub year: Option<i64>,
 }
@@ -74,10 +75,16 @@ impl RefractTarget {
                     else {
                         continue;
                     };
+                    let rmdb_id = item
+                        .get("ids")
+                        .and_then(|i| i.get("rmdb"))
+                        .and_then(|r| r.as_str())
+                        .map(|s| s.to_string());
                     let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string();
                     let year = item.get("year").and_then(|y| y.as_i64());
                     out.push(LibraryGame {
                         refract_id: id.to_string(),
+                        rmdb_id,
                         title,
                         year,
                     });
@@ -91,6 +98,27 @@ impl RefractTarget {
         }
         out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
         Ok(out)
+    }
+
+    /// Look up RMDB id for a Refract game id via library item.
+    pub async fn rmdb_id_for(&self, refract_id: &str) -> Option<String> {
+        let id = refract_id.to_string();
+        let resp = self
+            .send_with_token(|client, token| {
+                client
+                    .get(format!("https://getrefract.app/v1/games/library/{}", id))
+                    .bearer_auth(token)
+            })
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        v.get("ids")
+            .and_then(|i| i.get("rmdb"))
+            .and_then(|r| r.as_str())
+            .map(|s| s.to_string())
     }
 }
 

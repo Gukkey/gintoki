@@ -1,11 +1,70 @@
 use std::path::{Path, PathBuf};
 
-pub fn icon_path_for_key(key: &str) -> PathBuf {
-    let safe: String = key
-        .chars()
+fn safe_key(key: &str) -> String {
+    key.chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    crate::storage::icons_dir().join(format!("{}.png", safe))
+        .collect()
+}
+
+pub fn icon_path_for_key(key: &str) -> PathBuf {
+    crate::storage::icons_dir().join(format!("{}.png", safe_key(key)))
+}
+
+pub fn cover_path_for_key(key: &str) -> PathBuf {
+    crate::storage::icons_dir().join(format!("{}_cover.jpg", safe_key(key)))
+}
+
+/// Download a Discord app icon (`https://cdn.discordapp.com/app-icons/{id}/{hash}.png?size=128`).
+pub fn download_discord_icon(discord_id: &str, icon_hash: &str, dest: &Path) -> anyhow::Result<()> {
+    if dest.exists() {
+        return Ok(());
+    }
+    let url = format!(
+        "https://cdn.discordapp.com/app-icons/{}/{}.png?size=128",
+        discord_id, icon_hash
+    );
+    download_to_file(&url, dest)
+}
+
+/// Download a Steam portrait library cover.
+pub fn download_steam_cover(steam_id: &str, dest: &Path) -> anyhow::Result<()> {
+    if dest.exists() {
+        return Ok(());
+    }
+    let url = format!(
+        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{}/library_600x900_2x.jpg",
+        steam_id
+    );
+    download_to_file(&url, dest)
+}
+
+fn download_to_file(url: &str, dest: &Path) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()?;
+        let resp = client.get(url).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("image download failed ({}): {}", resp.status(), url);
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() < 64 {
+            anyhow::bail!("image response too small");
+        }
+        // Validate it decodes as an image before saving
+        let img = image::load_from_memory(&bytes)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Re-encode to ensure consistent format for GPUI
+        if dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")) {
+            img.to_rgb8().save(dest)?;
+        } else {
+            img.to_rgba8().save(dest)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
 }
 
 /// Extracts the embedded icon from an executable on Windows and saves it as a PNG.

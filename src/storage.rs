@@ -41,8 +41,18 @@ pub struct GameSummary {
     pub last_played_at: String,
     pub session_count: i64,
     pub refract_id: Option<String>,
+    pub rmdb_id: Option<String>,
     pub exe_path: Option<String>,
     pub folder: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GameMeta {
+    pub game_key: String,
+    pub refract_id: Option<String>,
+    pub rmdb_id: Option<String>,
+    pub discord_icon_hash: Option<String>,
+    pub steam_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +95,13 @@ impl Storage {
                 folder TEXT NOT NULL UNIQUE,
                 game_name TEXT NOT NULL,
                 refract_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS game_meta (
+                game_key TEXT PRIMARY KEY,
+                refract_id TEXT,
+                rmdb_id TEXT,
+                discord_icon_hash TEXT,
+                steam_id TEXT
             );",
         )?;
         // Migrations for live tracking & pause
@@ -118,6 +135,66 @@ impl Storage {
             conn.execute("ALTER TABLE game_rules ADD COLUMN exe_path TEXT", [])?;
         }
         Ok(Self { conn })
+    }
+
+    pub fn get_game_meta(&self, key: &str) -> Option<GameMeta> {
+        self.conn
+            .query_row(
+                "SELECT game_key, refract_id, rmdb_id, discord_icon_hash, steam_id FROM game_meta WHERE game_key = ?1",
+                params![key],
+                |r| {
+                    Ok(GameMeta {
+                        game_key: r.get(0)?,
+                        refract_id: r.get(1)?,
+                        rmdb_id: r.get(2)?,
+                        discord_icon_hash: r.get(3)?,
+                        steam_id: r.get(4)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    pub fn upsert_game_meta(&self, meta: &GameMeta) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO game_meta (game_key, refract_id, rmdb_id, discord_icon_hash, steam_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(game_key) DO UPDATE SET
+                refract_id = COALESCE(?2, refract_id),
+                rmdb_id = COALESCE(?3, rmdb_id),
+                discord_icon_hash = COALESCE(?4, discord_icon_hash),
+                steam_id = COALESCE(?5, steam_id)",
+            params![
+                meta.game_key,
+                meta.refract_id,
+                meta.rmdb_id,
+                meta.discord_icon_hash,
+                meta.steam_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn all_game_meta(&self) -> Vec<GameMeta> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT game_key, refract_id, rmdb_id, discord_icon_hash, steam_id FROM game_meta",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(GameMeta {
+                    game_key: r.get(0)?,
+                    refract_id: r.get(1)?,
+                    rmdb_id: r.get(2)?,
+                    discord_icon_hash: r.get(3)?,
+                    steam_id: r.get(4)?,
+                })
+            }) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            }
+        }
+        out
     }
 
     pub fn insert_open_session(
@@ -277,16 +354,24 @@ impl Storage {
                 r.get::<_, Option<String>>(6)?,
             ))
         })?;
+        let meta_map: std::collections::HashMap<String, GameMeta> = self
+            .all_game_meta()
+            .into_iter()
+            .map(|m| (m.game_key.clone(), m))
+            .collect();
+
         let mut summaries: Vec<GameSummary> = Vec::new();
         for row in rows {
             let (key, name, total_secs, last_played, count, refract_id, exe_path) = row?;
+            let meta = meta_map.get(&key);
             summaries.push(GameSummary {
                 key,
                 name,
                 total_minutes: total_secs / 60,
                 last_played_at: last_played,
                 session_count: count,
-                refract_id,
+                refract_id: refract_id.or_else(|| meta.and_then(|m| m.refract_id.clone())),
+                rmdb_id: meta.and_then(|m| m.rmdb_id.clone()),
                 exe_path,
                 folder: None,
             });
@@ -303,7 +388,13 @@ impl Storage {
                     existing.exe_path = r.exe_path.clone();
                 }
                 existing.folder = Some(r.folder.clone());
+                if existing.rmdb_id.is_none() {
+                    if let Some(m) = meta_map.get(&existing.key) {
+                        existing.rmdb_id = m.rmdb_id.clone();
+                    }
+                }
             } else {
+                let meta = meta_map.get(&rule_key);
                 summaries.push(GameSummary {
                     key: rule_key,
                     name: r.game_name,
@@ -311,6 +402,7 @@ impl Storage {
                     last_played_at: String::new(),
                     session_count: 0,
                     refract_id: r.refract_id,
+                    rmdb_id: meta.and_then(|m| m.rmdb_id.clone()),
                     exe_path: r.exe_path,
                     folder: Some(r.folder),
                 });
