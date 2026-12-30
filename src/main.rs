@@ -2845,15 +2845,6 @@ impl GintokiView {
                                         },
                                     )),
                             )
-                            .children((!last_seen.is_empty()).then(|| {
-                                div()
-                                    .p(px(10.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(theme::BG_RAISED))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!("Last scan: {}", last_seen))
-                            })),
                     )
                     // Data & Rules section
                     .child(
