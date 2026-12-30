@@ -272,6 +272,64 @@ pub fn extract_exe_icon(_exe_path: &Path, _dest: &Path) -> anyhow::Result<()> {
     anyhow::bail!("exe icon extraction only supported on Windows")
 }
 
+/// Builds an HICON of the given size from PNG bytes.
+#[cfg(windows)]
+pub fn hicon_from_png(png_bytes: &[u8], size: u32) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleBitmap, GetDC,
+        ReleaseDC, SetDIBits,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+
+    let img = match image::load_from_memory(png_bytes) {
+        Ok(i) => i.to_rgba8(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let resized = image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3);
+    let (w, h) = resized.dimensions();
+
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let p = resized.get_pixel(x, y);
+            let idx = ((y * w + x) * 4) as usize;
+            bgra[idx] = p[2];
+            bgra[idx + 1] = p[1];
+            bgra[idx + 2] = p[0];
+            bgra[idx + 3] = p[3];
+        }
+    }
+
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        let color_bmp = CreateCompatibleBitmap(hdc, w as i32, h as i32);
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w as i32;
+        bmi.bmiHeader.biHeight = -(h as i32);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB as u32;
+        SetDIBits(hdc, color_bmp, 0, h, bgra.as_ptr() as *const _, &bmi, 0);
+        let mask_bmp = CreateBitmap(w as i32, h as i32, 1, 1, std::ptr::null());
+        let mut icon_info: ICONINFO = std::mem::zeroed();
+        icon_info.fIcon = 1;
+        icon_info.hbmMask = mask_bmp;
+        icon_info.hbmColor = color_bmp;
+        let hicon = CreateIconIndirect(&icon_info);
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        windows_sys::Win32::Graphics::Gdi::DeleteObject(color_bmp as _);
+        windows_sys::Win32::Graphics::Gdi::DeleteObject(mask_bmp as _);
+        hicon
+    }
+}
+
+/// Builds a 32x32 HICON from PNG bytes for use in the system tray.
+#[cfg(windows)]
+pub fn create_tray_icon_from_png(png_bytes: &[u8]) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    hicon_from_png(png_bytes, 32)
+}
+
 /// Finds the primary executable inside a game folder.
 pub fn find_primary_exe(folder: &Path) -> Option<PathBuf> {
     if !folder.is_dir() {
@@ -332,54 +390,17 @@ pub fn find_primary_exe(folder: &Path) -> Option<PathBuf> {
 #[cfg(windows)]
 pub fn set_window_icon_from_png(hwnd: isize, png_bytes: &[u8]) -> anyhow::Result<()> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LoadImageW, SendMessageW, WM_SETICON,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON};
 
-    let img = image::load_from_memory(png_bytes)?.to_rgba8();
-    let (w, h) = img.dimensions();
-    // Create HICON via CreateIcon with 32bpp BGRA
-    use windows_sys::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleBitmap, GetDC, ReleaseDC, SetDIBits};
-    use windows_sys::Win32::UI::WindowsAndMessaging::CreateIcon;
-
-    let mut bgra = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let src = ((y * w + x) * 4) as usize;
-            let dst = ((y * w + x) * 4) as usize;
-            let pixel = img.get_pixel(x, y);
-            bgra[dst] = pixel[2];
-            bgra[dst + 1] = pixel[1];
-            bgra[dst + 2] = pixel[0];
-            bgra[dst + 3] = pixel[3];
-        }
-    }
-    let hdc = unsafe { GetDC(std::ptr::null_mut()) };
-    let color_bmp = unsafe { CreateCompatibleBitmap(hdc, w as i32, h as i32) };
-    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = w as i32;
-    bmi.bmiHeader.biHeight = -(h as i32);
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB as u32;
-    unsafe {
-        SetDIBits(hdc, color_bmp, 0, h, bgra.as_ptr() as *const _, &bmi, 0);
-    }
-    let mask_bmp = unsafe { CreateBitmap(w as i32, h as i32, 1, 1, std::ptr::null()) };
-    let hicon = unsafe { CreateIcon(std::ptr::null_mut(), w as i32, h as i32, 1, 32, mask_bmp as *const u8, color_bmp as *const u8) };
-    unsafe {
-        ReleaseDC(std::ptr::null_mut(), hdc);
-        windows_sys::Win32::Graphics::Gdi::DeleteObject(color_bmp as _);
-        windows_sys::Win32::Graphics::Gdi::DeleteObject(mask_bmp as _);
-    }
-    if hicon.is_null() {
-        anyhow::bail!("CreateIcon failed");
+    let big = hicon_from_png(png_bytes, 48);
+    let small = hicon_from_png(png_bytes, 16);
+    if big.is_null() || small.is_null() {
+        anyhow::bail!("CreateIconIndirect failed");
     }
     let hwnd = hwnd as HWND;
     unsafe {
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, hicon as LPARAM);
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, hicon as LPARAM);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
     }
     Ok(())
 }

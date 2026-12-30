@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Gintoki
+Exec=gintoki
+Icon=gintoki
+Categories=Game;Utility;
+Terminal=false

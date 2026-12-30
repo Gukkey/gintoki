@@ -80,12 +80,19 @@ mod ui_icons {
 mod winmenu {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const SETTINGS_CMD: usize = 0x0010;
+    const SHOW_CMD: usize = 0x0020;
+    const QUIT_CMD: usize = 0x0021;
+    const WM_TRAYICON: u32 = WM_USER + 1;
+    const TRAY_UID: u32 = 1;
     static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
     static OLD_PROC: AtomicIsize = AtomicIsize::new(0);
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
     unsafe fn ensure_settings_item(hwnd: HWND) {
         let menu = unsafe { GetSystemMenu(hwnd, 0) };
@@ -128,6 +135,60 @@ mod winmenu {
             SETTINGS_REQUESTED.store(true, Ordering::SeqCst);
             return 0;
         }
+        if msg == WM_CLOSE {
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            return 0;
+        }
+        if msg == WM_TRAYICON {
+            match lparam as u32 {
+                WM_LBUTTONDBLCLK | WM_LBUTTONUP => unsafe {
+                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                },
+                WM_RBUTTONUP => unsafe {
+                    let menu = CreatePopupMenu();
+                    if !menu.is_null() {
+                        let show_text: Vec<u16> =
+                            "Show\0".encode_utf16().collect();
+                        let quit_text: Vec<u16> = "Quit\0".encode_utf16().collect();
+                        AppendMenuW(menu, MF_STRING, SHOW_CMD, show_text.as_ptr());
+                        AppendMenuW(menu, MF_STRING, QUIT_CMD, quit_text.as_ptr());
+                        let mut pt = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut pt);
+                        SetForegroundWindow(hwnd);
+                        let cmd = TrackPopupMenu(
+                            menu,
+                            TPM_RETURNCMD | TPM_NONOTIFY,
+                            pt.x,
+                            pt.y,
+                            0,
+                            hwnd,
+                            std::ptr::null(),
+                        );
+                        DestroyMenu(menu);
+                        match cmd as usize {
+                            SHOW_CMD => {
+                                ShowWindow(hwnd, SW_SHOW);
+                                ShowWindow(hwnd, SW_RESTORE);
+                                SetForegroundWindow(hwnd);
+                            }
+                            QUIT_CMD => {
+                                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                                nid.hWnd = hwnd;
+                                nid.uID = TRAY_UID;
+                                Shell_NotifyIconW(NIM_DELETE, &nid);
+                                QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+            return 0;
+        }
         if msg == WM_INITMENU {
             let old = OLD_PROC.load(Ordering::SeqCst);
             let res = if old != 0 {
@@ -138,6 +199,13 @@ mod winmenu {
             };
             unsafe { ensure_settings_item(hwnd) };
             return res;
+        }
+        if msg == WM_DESTROY {
+            let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
         }
         let old = OLD_PROC.load(Ordering::SeqCst);
         if old != 0 {
@@ -161,12 +229,37 @@ mod winmenu {
             if old != 0 {
                 OLD_PROC.store(old, Ordering::SeqCst);
             }
+            // Tray icon from embedded logo PNG
+            let mut hicon = crate::icons::create_tray_icon_from_png(crate::LOGO_BYTES);
+            if hicon.is_null() {
+                hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            }
+            // Tray icon
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAYICON;
+            nid.hIcon = hicon;
+            let tip = "Gintoki\0".encode_utf16().collect::<Vec<u16>>();
+            for (i, c) in tip.iter().enumerate() {
+                if i < nid.szTip.len() {
+                    nid.szTip[i] = *c;
+                }
+            }
+            Shell_NotifyIconW(NIM_ADD, &nid);
         }
+        MAIN_HWND.store(hwnd as isize, Ordering::SeqCst);
         let _ = crate::icons::set_window_icon_from_png(win32.hwnd.get(), crate::LOGO_BYTES);
     }
 
     pub fn take_settings_request() -> bool {
         SETTINGS_REQUESTED.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn take_quit_request() -> bool {
+        QUIT_REQUESTED.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -2354,7 +2447,6 @@ impl GintokiView {
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .max_w(px(720.))
                     .w_full()
                     .p(px(22.))
                     // Refract Account section
@@ -3491,6 +3583,12 @@ fn main() {
                                 cx.notify();
                             });
                             app.activate(true);
+                        });
+                    }
+                    #[cfg(windows)]
+                    if winmenu::take_quit_request() {
+                        let _ = cx.update(|app| {
+                            app.quit();
                         });
                     }
 
